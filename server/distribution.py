@@ -1,0 +1,168 @@
+"""Package validation, download authorization, search, and operations."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import io
+import json
+import secrets
+import time
+import uuid
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .db import database
+from .domain import BackendService, DomainError
+from .storage import LocalArtifactStorage, StoredArtifact
+
+
+@dataclass(frozen=True)
+class PackageManifest:
+    plugin_id: str
+    version: str
+    name: str
+
+
+class PackageValidator:
+    def __init__(self, max_bytes: int = 50 * 1024 * 1024) -> None:
+        self.max_bytes = max_bytes
+
+    def validate(self, content: bytes) -> PackageManifest:
+        if len(content) > self.max_bytes:
+            raise DomainError("package_too_large", "Package exceeds the size limit", 413)
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                names = set(archive.namelist())
+                if "manifest.json" not in names:
+                    raise DomainError("manifest_missing", "Package must contain manifest.json")
+                manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+        except zipfile.BadZipFile as exc:
+            raise DomainError("invalid_package", "Package must be a valid zip archive") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise DomainError("invalid_manifest", "manifest.json must contain valid JSON") from exc
+        if not isinstance(manifest, dict) or not all(isinstance(manifest.get(key), str) and manifest[key] for key in ("id", "version", "name")):
+            raise DomainError("invalid_manifest", "manifest.json requires id, version, and name")
+        return PackageManifest(manifest["id"], manifest["version"], manifest["name"])
+
+
+class DistributionService:
+    def __init__(self, database_path: Path, storage: LocalArtifactStorage, secret: bytes = b"development-only-change-me") -> None:
+        self.database_path = database_path
+        self.storage = storage
+        self.secret = secret
+        self.validator = PackageValidator()
+        self.domain = BackendService(database_path)
+
+    def upload_plugin_package(self, actor_id: str, plugin_slug: str, version: str, content: bytes) -> Dict[str, Any]:
+        manifest = self.validator.validate(content)
+        if manifest.version != version:
+            raise DomainError("version_mismatch", "Manifest version does not match upload version")
+        with database(self.database_path) as connection:
+            plugin = connection.execute("SELECT id FROM plugins WHERE slug = ?", (plugin_slug,)).fetchone()
+            if not plugin:
+                raise DomainError("plugin_not_found", "Plugin was not found", 404)
+            self.domain._require_owner(connection, plugin["id"], actor_id)
+            row = connection.execute(
+                "SELECT id FROM plugin_versions WHERE plugin_id = ? AND version = ?",
+                (plugin["id"], version),
+            ).fetchone()
+            if not row:
+                raise DomainError("version_not_found", "Plugin version must be registered before upload", 404)
+            key = f"plugins/{plugin_slug}/{version}.zip"
+            stored = self.storage.put(key, content)
+            connection.execute(
+                "UPDATE plugin_versions SET storage_key = ?, sha256 = ?, size_bytes = ?, status = 'pending' WHERE id = ?",
+                (stored.key, stored.sha256, stored.size_bytes, row["id"]),
+            )
+        return {"version_id": row["id"], "storage_key": stored.key, "sha256": stored.sha256, "size_bytes": stored.size_bytes, "status": "pending"}
+
+    def issue_download_token(self, version_id: str, ttl_seconds: int = 300) -> str:
+        with database(self.database_path) as connection:
+            row = connection.execute(
+                "SELECT storage_key, sha256, status FROM plugin_versions WHERE id = ?", (version_id,)
+            ).fetchone()
+        if not row or row["status"] != "published" or not row["storage_key"]:
+            raise DomainError("artifact_unavailable", "Published artifact is not available", 404)
+        payload = {"version_id": version_id, "key": row["storage_key"], "sha256": row["sha256"], "exp": int(time.time()) + ttl_seconds}
+        encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+        signature = hmac.new(self.secret, encoded.encode(), hashlib.sha256).hexdigest()
+        return f"{encoded}.{signature}"
+
+    def download(self, token: str) -> Tuple[bytes, str]:
+        try:
+            encoded, signature = token.split(".", 1)
+            expected = hmac.new(self.secret, encoded.encode(), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(signature, expected):
+                raise DomainError("invalid_download_token", "Download token is invalid", 401)
+            padded = encoded + "=" * (-len(encoded) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(padded).decode())
+        except (ValueError, KeyError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise DomainError("invalid_download_token", "Download token is invalid", 401) from exc
+        if int(payload.get("exp", 0)) < int(time.time()):
+            raise DomainError("expired_download_token", "Download token has expired", 401)
+        return self.storage.get(payload["key"]), payload["sha256"]
+
+    def search_plugins(self, query: str = "", page: int = 1, page_size: int = 20) -> Dict[str, Any]:
+        page = max(page, 1)
+        page_size = min(max(page_size, 1), 100)
+        pattern = f"%{query}%"
+        with database(self.database_path) as connection:
+            total = connection.execute(
+                "SELECT COUNT(*) FROM plugins WHERE status = 'published' AND (name LIKE ? OR slug LIKE ? OR description LIKE ?)",
+                (pattern, pattern, pattern),
+            ).fetchone()[0]
+            rows = connection.execute(
+                """SELECT slug, name, description, category, license FROM plugins
+                   WHERE status = 'published' AND (name LIKE ? OR slug LIKE ? OR description LIKE ?)
+                   ORDER BY name LIMIT ? OFFSET ?""",
+                (pattern, pattern, pattern, page_size, (page - 1) * page_size),
+            ).fetchall()
+        return {"items": [dict(row) for row in rows], "page": page, "page_size": page_size, "total": total}
+
+    def record_download(self, resource_type: str, resource_id: str, actor_id: Optional[str] = None, request_id: Optional[str] = None) -> None:
+        with database(self.database_path) as connection:
+            connection.execute(
+                "INSERT INTO download_events(id, resource_type, resource_id, actor_id, request_id) VALUES (?, ?, ?, ?, ?)",
+                (str(uuid.uuid4()), resource_type, resource_id, actor_id, request_id),
+            )
+
+    def open_report(self, plugin_version_id: str, reason: str, reporter_id: Optional[str] = None) -> str:
+        report_id = str(uuid.uuid4())
+        with database(self.database_path) as connection:
+            if not connection.execute("SELECT 1 FROM plugin_versions WHERE id = ?", (plugin_version_id,)).fetchone():
+                raise DomainError("version_not_found", "Plugin version was not found", 404)
+            connection.execute(
+                "INSERT INTO reports(id, reporter_id, plugin_version_id, reason) VALUES (?, ?, ?, ?)",
+                (report_id, reporter_id, plugin_version_id, reason),
+            )
+        return report_id
+
+    def block_version(self, version_id: str, actor_id: str, reason: str) -> None:
+        with database(self.database_path) as connection:
+            connection.execute("UPDATE plugin_versions SET status = 'blocked' WHERE id = ?", (version_id,))
+            connection.execute(
+                "INSERT INTO audit_logs(id, actor_id, action, resource_type, resource_id, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
+                (str(uuid.uuid4()), actor_id, "block", "plugin_version", version_id, json.dumps({"reason": reason})),
+            )
+
+
+class FixedWindowRateLimiter:
+    def __init__(self, limit: int = 60, window_seconds: int = 60) -> None:
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self._windows: Dict[str, Tuple[int, int]] = {}
+
+    def allow(self, key: str) -> bool:
+        now = int(time.time())
+        window = now // self.window_seconds
+        current_window, count = self._windows.get(key, (window, 0))
+        if current_window != window:
+            count = 0
+            current_window = window
+        count += 1
+        self._windows[key] = (current_window, count)
+        return count <= self.limit

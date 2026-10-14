@@ -64,6 +64,34 @@ class ServerFoundationTests(unittest.TestCase):
                 thread.join(timeout=2)
                 server.server_close()
 
+    def test_domain_http_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(database_path=Path(directory) / "axyne.db")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), create_app(settings))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                connection = HTTPConnection(*server.server_address)
+                connection.request("POST", "/v1/auth/register", json.dumps({"email": "api@example.com", "display_name": "API", "password": "correct horse"}), {"Content-Type": "application/json"})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 201)
+                connection.request("POST", "/v1/auth/login", json.dumps({"email": "api@example.com", "password": "correct horse"}), {"Content-Type": "application/json"})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                token = json.loads(response.read())["data"]["token"]
+                headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+                connection.request("POST", "/v1/plugins", json.dumps({"slug": "api-plugin", "name": "API Plugin"}), headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 201)
+                connection.request("GET", "/v1/plugins/search?q=api")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.read())["data"]["total"], 0)
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

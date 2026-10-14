@@ -37,6 +37,12 @@ class Request:
             raise ApiError(HTTPStatus.BAD_REQUEST, "invalid_json", "Request body must be a JSON object")
         return value
 
+    def bearer_token(self) -> Optional[str]:
+        value = self.handler.headers.get("Authorization", "")
+        if value.startswith("Bearer "):
+            return value[7:].strip() or None
+        return None
+
 
 class ApiHandler(BaseHTTPRequestHandler):
     routes: dict[tuple[str, str], Route] = {}
