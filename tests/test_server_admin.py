@@ -42,6 +42,8 @@ class AdminApiTests(unittest.TestCase):
                 self.assertEqual(connection.getresponse().status, 200)
                 connection.request("GET", "/api/v1/releases/latest?platform=linux")
                 self.assertEqual(connection.getresponse().status, 200)
+                connection.request("GET", "/api/v1/releases/2.0.0/download")
+                self.assertEqual(connection.getresponse().status, 200)
                 connection.request("GET", "/api/v1/update/check?version=1.0.0&platform=linux")
                 self.assertTrue(json.loads(connection.getresponse().read())["data"]["update_available"])
                 connection.request("GET", "/api/v1/health")
