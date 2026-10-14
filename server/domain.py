@@ -386,15 +386,18 @@ class BackendService:
             ).fetchall()
         return {"items": [dict(row) for row in rows], "page": page, "page_size": page_size, "total": total}
 
-    def get_plugin(self, plugin_ref: str, include_versions: bool = True) -> Dict[str, Any]:
+    def get_plugin(self, plugin_ref: str, include_versions: bool = True, actor_id: Optional[str] = None) -> Dict[str, Any]:
         with database(self.database_path) as connection:
             plugin = connection.execute("SELECT id, slug, name, description, category, license, status, owner_id, created_at, updated_at FROM plugins WHERE id = ? OR slug = ?", (plugin_ref, plugin_ref)).fetchone()
             if not plugin:
                 raise DomainError("plugin_not_found", "Plugin was not found", 404)
-            result = dict(plugin)
+            if actor_id != plugin["owner_id"] and plugin["status"] != "published":
+                raise DomainError("plugin_not_found", "Plugin was not found", 404)
+            result = {key: plugin[key] for key in ("id", "slug", "name", "description", "category", "license")}
             if include_versions:
-                versions = connection.execute("SELECT id, version, channel, status, min_ide_version, max_ide_version, platforms_json, changelog, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ? ORDER BY created_at DESC", (plugin["id"],)).fetchall()
-                result["versions"] = [self._version_dict(row) for row in versions]
+                version_clause = "" if actor_id == plugin["owner_id"] else " AND status = 'published'"
+                versions = connection.execute(f"SELECT id, version, channel, status, min_ide_version, max_ide_version, platforms_json, changelog, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ?{version_clause} ORDER BY created_at DESC", (plugin["id"],)).fetchall()
+                result["versions"] = [self._version_dict(row, public=actor_id != plugin["owner_id"]) for row in versions]
             return result
 
     def update_plugin(self, actor_id: str, plugin_ref: str, fields: Dict[str, Any]) -> Dict[str, Any]:
@@ -419,8 +422,8 @@ class BackendService:
     def list_plugin_versions(self, plugin_ref: str, actor_id: Optional[str] = None) -> List[Dict[str, Any]]:
         with database(self.database_path) as connection:
             plugin = self._plugin_row(connection, plugin_ref)
-            if actor_id != plugin["owner_id"] and plugin["status"] != "published":
-                raise DomainError("forbidden", "Published plugin access is required", 403)
+            if actor_id != plugin["owner_id"]:
+                raise DomainError("forbidden", "Plugin ownership is required", 403)
             rows = connection.execute("SELECT id, version, channel, status, min_ide_version, max_ide_version, platforms_json, changelog, storage_key, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ? ORDER BY created_at DESC", (plugin["id"],)).fetchall()
             return [self._version_dict(row) for row in rows]
 
@@ -430,9 +433,11 @@ class BackendService:
             row = connection.execute("SELECT * FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
             if not row:
                 raise DomainError("version_not_found", "Plugin version was not found", 404)
-            if actor_id != plugin["owner_id"] and (plugin["status"] != "published" or row["status"] != "published"):
-                raise DomainError("forbidden", "Published version access is required", 403)
-            return self._version_dict(row)
+            if actor_id is not None and actor_id != plugin["owner_id"]:
+                raise DomainError("forbidden", "Plugin ownership is required", 403)
+            if actor_id is None and (plugin["status"] != "published" or row["status"] != "published"):
+                raise DomainError("version_not_found", "Plugin version was not found", 404)
+            return self._version_dict(row, public=actor_id is None)
 
     def delete_plugin_version(self, actor_id: str, plugin_ref: str, version: str) -> None:
         with database(self.database_path) as connection:
@@ -459,10 +464,13 @@ class BackendService:
         return [row[0] for row in rows]
 
     @staticmethod
-    def _version_dict(row: Any) -> Dict[str, Any]:
+    def _version_dict(row: Any, public: bool = False) -> Dict[str, Any]:
         value = dict(row)
         if "platforms_json" in value:
             value["platforms"] = json.loads(value.pop("platforms_json") or "[]")
+        if public:
+            for key in ("storage_key", "sha256", "size_bytes"):
+                value.pop(key, None)
         return value
 
     @staticmethod
