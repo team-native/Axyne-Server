@@ -49,6 +49,16 @@ class Session:
     developer_id: str
     token: str
     expires_at: str
+    token_kind: str = "access"
+    role: str = "developer"
+    refresh_token: Optional[str] = None
+    refresh_expires_at: Optional[str] = None
+
+    def as_dict(self) -> Dict[str, Any]:
+        value: Dict[str, Any] = {"developer_id": self.developer_id, "role": self.role, "access_token": self.token, "token": self.token, "expires_at": self.expires_at}
+        if self.refresh_token:
+            value.update({"refresh_token": self.refresh_token, "refresh_expires_at": self.refresh_expires_at})
+        return value
 
 
 class DomainError(Exception):
@@ -81,34 +91,101 @@ class BackendService:
                 if "UNIQUE constraint failed" in str(exc):
                     raise DomainError("email_taken", "Email is already registered", 409) from exc
                 raise
-        return {"id": developer_id, "email": email.casefold(), "display_name": display_name.strip()}
+        return {"id": developer_id, "email": email.casefold(), "display_name": display_name.strip(), "role": "developer"}
 
-    def login(self, email: str, password: str, ttl_hours: int = 24) -> Session:
+    def login(self, email: str, password: str, ttl_hours: int = 24) -> Dict[str, Any]:
         with database(self.database_path) as connection:
             row = connection.execute(
-                "SELECT id, password_digest, status FROM developers WHERE email = ?", (email.casefold(),)
+                "SELECT id, password_digest, status, role FROM developers WHERE email = ?", (email.casefold(),)
             ).fetchone()
             if not row or row["status"] != "active" or not _verify_password(password, row["password_digest"]):
                 raise DomainError("invalid_credentials", "Email or password is incorrect", 401)
-            token = secrets.token_urlsafe(32)
-            expires = _now() + timedelta(hours=ttl_hours)
-            connection.execute(
-                "INSERT INTO sessions(id, developer_id, token_digest, expires_at) VALUES (?, ?, ?, ?)",
-                (str(uuid.uuid4()), row["id"], _token_digest(token), _stamp(expires)),
-            )
-        return Session(row["id"], token, _stamp(expires))
+            access = self._issue_session(connection, row["id"], "access", timedelta(hours=ttl_hours))
+            refresh = self._issue_session(connection, row["id"], "refresh", timedelta(days=30))
+            return Session(row["id"], access.token, access.expires_at, "access", row["role"], refresh.token, refresh.expires_at)
 
-    def authenticate(self, token: str) -> str:
+    @staticmethod
+    def _issue_session(connection: Any, developer_id: str, token_kind: str, lifetime: timedelta) -> Session:
+        token = secrets.token_urlsafe(32)
+        expires = _now() + lifetime
+        connection.execute(
+            "INSERT INTO sessions(id, developer_id, token_digest, token_kind, expires_at) VALUES (?, ?, ?, ?, ?)",
+            (str(uuid.uuid4()), developer_id, _token_digest(token), token_kind, _stamp(expires)),
+        )
+        return Session(developer_id, token, _stamp(expires), token_kind)
+
+    def authenticate(self, token: str, token_kind: str = "access") -> str:
         with database(self.database_path) as connection:
             row = connection.execute(
-                "SELECT developer_id, expires_at, revoked_at FROM sessions WHERE token_digest = ?",
+                "SELECT developer_id, expires_at, revoked_at, token_kind FROM sessions WHERE token_digest = ?",
                 (_token_digest(token),),
             ).fetchone()
-        if not row or row["revoked_at"]:
+        if not row or row["revoked_at"] or row["token_kind"] != token_kind:
             raise DomainError("invalid_session", "Session is invalid", 401)
         if datetime.fromisoformat(row["expires_at"]) <= _now():
             raise DomainError("expired_session", "Session has expired", 401)
         return row["developer_id"]
+
+    def refresh(self, refresh_token: str) -> Dict[str, Any]:
+        with database(self.database_path) as connection:
+            developer_id = self.authenticate(refresh_token, "refresh")
+            row = connection.execute("SELECT role FROM developers WHERE id = ?", (developer_id,)).fetchone()
+            if not row:
+                raise DomainError("developer_not_found", "Developer was not found", 404)
+            access = self._issue_session(connection, developer_id, "access", timedelta(hours=24))
+            return Session(developer_id, access.token, access.expires_at, "access", row["role"])
+
+    def revoke_session(self, token: str) -> None:
+        with database(self.database_path) as connection:
+            changed = connection.execute("UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE token_digest = ? AND revoked_at IS NULL", (_token_digest(token),)).rowcount
+            if not changed:
+                raise DomainError("invalid_session", "Session is invalid", 401)
+
+    def get_developer(self, developer_id: str) -> Dict[str, Any]:
+        with database(self.database_path) as connection:
+            row = connection.execute("SELECT id, email, display_name, role, status, created_at FROM developers WHERE id = ?", (developer_id,)).fetchone()
+        if not row:
+            raise DomainError("developer_not_found", "Developer was not found", 404)
+        return dict(row)
+
+    def oauth_start(self, provider: str) -> Dict[str, str]:
+        if provider not in {"github", "google"}:
+            raise DomainError("unsupported_oauth_provider", "OAuth provider is not supported", 400)
+        state = secrets.token_urlsafe(24)
+        return {"provider": provider, "state": state, "authorization_url": f"/v1/auth/oauth/{provider}/callback?state={state}"}
+
+    def oauth_callback(self, provider: str, code: str, email: str = "", display_name: str = "") -> Dict[str, Any]:
+        if provider not in {"github", "google"}:
+            raise DomainError("unsupported_oauth_provider", "OAuth provider is not supported", 400)
+        if not code:
+            raise DomainError("missing_oauth_code", "OAuth code is required", 400)
+        if not email or "@" not in email:
+            raise DomainError("oauth_identity_required", "OAuth identity email is required", 400)
+        try:
+            with database(self.database_path) as connection:
+                row = connection.execute("SELECT id, role FROM developers WHERE email = ?", (email.casefold(),)).fetchone()
+                if not row:
+                    developer_id = str(uuid.uuid4())
+                    connection.execute("INSERT INTO developers(id, email, display_name, password_digest) VALUES (?, ?, ?, ?)", (developer_id, email.casefold(), display_name or email.split("@", 1)[0], _password_digest(secrets.token_urlsafe(32))))
+                    role = "developer"
+                else:
+                    developer_id, role = row["id"], row["role"]
+                access = self._issue_session(connection, developer_id, "access", timedelta(hours=24))
+                refresh = self._issue_session(connection, developer_id, "refresh", timedelta(days=30))
+                return Session(developer_id, access.token, access.expires_at, "access", role, refresh.token, refresh.expires_at)
+        except Exception as exc:
+            if "UNIQUE constraint failed" in str(exc):
+                raise DomainError("email_taken", "Email is already registered", 409) from exc
+            raise
+
+    @staticmethod
+    def require_role(connection: Any, developer_id: str, *roles: str) -> Dict[str, Any]:
+        row = connection.execute("SELECT id, email, display_name, role, status FROM developers WHERE id = ?", (developer_id,)).fetchone()
+        if not row or row["status"] != "active":
+            raise DomainError("developer_not_found", "Developer was not found", 404)
+        if roles and row["role"] not in roles:
+            raise DomainError("forbidden", "Required role is missing", 403)
+        return dict(row)
 
     def create_plugin(self, owner_id: str, slug: str, name: str, description: str = "", category: str = "", license_name: str = "") -> Dict[str, Any]:
         plugin_id = str(uuid.uuid4())

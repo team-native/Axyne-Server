@@ -38,13 +38,39 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
     def login(request: Request) -> tuple[int, dict[str, object]]:
         body = request.json()
         session = domain_call(lambda: domain.login(body.get("email", ""), body.get("password", "")))
-        return HTTPStatus.OK, {"data": {"developer_id": session.developer_id, "token": session.token, "expires_at": session.expires_at}}
+        return HTTPStatus.OK, {"data": session.as_dict()}
 
     def current_developer(request: Request) -> str:
         token = request.bearer_token()
         if not token:
             raise ApiError(HTTPStatus.UNAUTHORIZED, "missing_token", "Bearer token is required")
         return domain_call(lambda: domain.authenticate(token))
+
+    def auth_refresh(request: Request) -> tuple[int, dict[str, object]]:
+        body = request.json()
+        result = domain_call(lambda: domain.refresh(body.get("refresh_token", "")))
+        return HTTPStatus.OK, {"data": result.as_dict()}
+
+    def auth_logout(request: Request) -> tuple[int, dict[str, object]]:
+        token = request.bearer_token()
+        if not token:
+            raise ApiError(HTTPStatus.UNAUTHORIZED, "missing_token", "Bearer token is required")
+        domain_call(lambda: domain.revoke_session(token))
+        return HTTPStatus.OK, {"data": {"status": "logged_out"}}
+
+    def auth_me(request: Request) -> tuple[int, dict[str, object]]:
+        return HTTPStatus.OK, {"data": domain_call(lambda: domain.get_developer(current_developer(request)))}
+
+    def oauth_start(request: Request) -> tuple[int, dict[str, object]]:
+        provider = request.handler.path.rsplit("/", 1)[-1]
+        return HTTPStatus.OK, {"data": domain_call(lambda: domain.oauth_start(provider))}
+
+    def oauth_callback(request: Request) -> tuple[int, dict[str, object]]:
+        provider = request.handler.path.split("/oauth/", 1)[1].split("/", 1)[0]
+        query = parse_qs(urlsplit(request.handler.path).query)
+        body = request.json()
+        result = domain_call(lambda: domain.oauth_callback(provider, query.get("code", [body.get("code", "")])[0], body.get("email", ""), body.get("display_name", "")))
+        return HTTPStatus.OK, {"data": result.as_dict()}
 
     def create_plugin(request: Request) -> tuple[int, dict[str, object]]:
         actor = current_developer(request)
@@ -136,6 +162,13 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         ("GET", "/readyz"): ready,
         ("POST", "/v1/auth/register"): register,
         ("POST", "/v1/auth/login"): login,
+        ("POST", "/v1/auth/refresh"): auth_refresh,
+        ("POST", "/v1/auth/logout"): auth_logout,
+        ("GET", "/v1/auth/me"): auth_me,
+        ("GET", "/v1/auth/oauth/github"): oauth_start,
+        ("GET", "/v1/auth/oauth/google"): oauth_start,
+        ("GET", "/v1/auth/oauth/github/callback"): oauth_callback,
+        ("GET", "/v1/auth/oauth/google/callback"): oauth_callback,
         ("POST", "/v1/plugins"): create_plugin,
         ("POST", "/v1/plugins/versions"): add_version,
         ("GET", "/v1/plugins/search"): search,

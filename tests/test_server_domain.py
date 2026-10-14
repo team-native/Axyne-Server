@@ -22,6 +22,12 @@ class ServerDomainTests(unittest.TestCase):
     def test_login_and_authentication(self) -> None:
         session = self.service.login("dev@example.com", "correct horse")
         self.assertEqual(self.service.authenticate(session.token), self.developer["id"])
+        self.assertEqual(session.role, "developer")
+        refreshed = self.service.refresh(session.refresh_token or "")
+        self.assertEqual(self.service.authenticate(refreshed.token), self.developer["id"])
+        self.service.revoke_session(session.token)
+        with self.assertRaises(DomainError):
+            self.service.authenticate(session.token)
         with self.assertRaises(DomainError) as error:
             self.service.login("dev@example.com", "wrong password")
         self.assertEqual(error.exception.code, "invalid_credentials")
