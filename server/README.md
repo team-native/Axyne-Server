@@ -23,3 +23,10 @@ Foundation endpoints:
 
 - `GET /healthz` — process health
 - `GET /readyz` — database readiness
+- `POST /v1/auth/register` and `POST /v1/auth/login` — developer identity
+- `POST /v1/plugins`, `POST /v1/plugins/versions` — catalog registration
+- `POST /v1/plugins/upload` — base64-encoded ZIP package upload
+- `POST /v1/plugins/publish` — publish a validated version
+- `GET /v1/plugins/search` and `/v1/plugins/compatible` — catalog queries
+- `GET /v1/releases` — IDE release metadata
+- `GET /v1/download-tokens` and `/v1/download` — signed artifact flow

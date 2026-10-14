@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import base64
+import io
 import tempfile
 import threading
 import unittest
+import zipfile
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -87,6 +90,27 @@ class ServerFoundationTests(unittest.TestCase):
                 response = connection.getresponse()
                 self.assertEqual(response.status, 200)
                 self.assertEqual(json.loads(response.read())["data"]["total"], 0)
+
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, "w") as package:
+                    package.writestr("manifest.json", json.dumps({"id": "api-plugin", "version": "1.0.0", "name": "API Plugin"}))
+                connection.request("POST", "/v1/plugins/versions", json.dumps({"plugin_slug": "api-plugin", "version": "1.0.0", "platforms": ["linux-x64"]}), headers)
+                response = connection.getresponse()
+                version = json.loads(response.read())["data"]
+                connection.request("POST", "/v1/plugins/upload", json.dumps({"plugin_slug": "api-plugin", "version": "1.0.0", "content_base64": base64.b64encode(archive.getvalue()).decode("ascii")}), headers)
+                response = connection.getresponse()
+                uploaded = json.loads(response.read())["data"]
+                connection.request("POST", "/v1/plugins/publish", json.dumps({"version_id": uploaded["version_id"]}), headers)
+                self.assertEqual(connection.getresponse().status, 200)
+                connection.request("GET", "/v1/plugins/compatible?ide_version=1.0.0&platform=linux-x64")
+                response = connection.getresponse()
+                self.assertEqual(json.loads(response.read())["data"][0]["slug"], "api-plugin")
+                connection.request("GET", f"/v1/download-tokens?version_id={version['id']}")
+                response = connection.getresponse()
+                token = json.loads(response.read())["data"]["token"]
+                connection.request("GET", f"/v1/download?token={token}")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
             finally:
                 server.shutdown()
                 thread.join(timeout=2)

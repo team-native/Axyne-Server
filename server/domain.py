@@ -186,6 +186,22 @@ class BackendService:
             )
         return {"id": release_id, "version": version, "channel": channel, "status": "published"}
 
+    def list_ide_releases(self, channel: Optional[str] = None, platform: Optional[str] = None) -> List[Dict[str, Any]]:
+        clauses = ["status = 'published'"]
+        values: List[str] = []
+        if channel:
+            clauses.append("channel = ?")
+            values.append(channel)
+        if platform:
+            clauses.append("platform = ?")
+            values.append(platform)
+        with database(self.database_path) as connection:
+            rows = connection.execute(
+                f"SELECT id, version, channel, platform, architecture, sha256, size_bytes, changelog FROM ide_releases WHERE {' AND '.join(clauses)} ORDER BY created_at DESC",
+                values,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def compatible_plugins(self, ide_version: str, platform: str, channel: str = "stable") -> List[Dict[str, Any]]:
         with database(self.database_path) as connection:
             rows = connection.execute(
