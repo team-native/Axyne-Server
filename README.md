@@ -25,8 +25,16 @@ curl http://127.0.0.1:8080/readyz
 
 ## 환경변수 설정
 
-현재 서버는 `.env` 파일을 자동으로 읽지 않습니다. 실행 전에 셸에서 `export`하거나,
-한 줄 명령 앞에 환경변수를 지정합니다.
+서버는 저장소 루트의 `.env` 파일을 자동으로 읽습니다. 먼저 예시 파일을 복사한 뒤
+필요한 값을 수정하세요.
+
+```bash
+cp .env.example .env
+python3 -m server
+```
+
+`.env`가 없을 때는 셸에서 `export`하거나 한 줄 명령 앞에 환경변수를 지정해도 됩니다.
+이미 셸에 설정된 환경변수는 `.env`보다 우선합니다.
 
 ```bash
 export AXYNE_HOST=0.0.0.0
@@ -36,6 +44,10 @@ export AXYNE_PUBLIC_BASE_URL=https://api.example.com
 export AXYNE_ARTIFACT_SECRET='충분히-긴-무작위-서명키'
 python3 -m server
 ```
+
+`.env`에는 실제 OAuth secret이나 운영용 서명 키를 커밋하지 마세요. `.env`와 로컬
+데이터 디렉터리는 `.gitignore`에 등록되어 있습니다. 전체 예시는
+[`.env.example`](.env.example) 파일에서 확인할 수 있습니다.
 
 환경변수 목록:
 
