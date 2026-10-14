@@ -3,8 +3,35 @@
 from __future__ import annotations
 
 import os
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
+
+
+def load_dotenv(path: Path | None = None) -> None:
+    """Load a simple dotenv file without overriding existing environment values."""
+
+    dotenv_path = path or Path(__file__).resolve().parent.parent / ".env"
+    if not dotenv_path.is_file():
+        return
+    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        name, raw_value = line.split("=", 1)
+        name = name.strip()
+        if not name or not name.replace("_", "a").isalnum() or name[0].isdigit():
+            continue
+        try:
+            parsed = shlex.split(raw_value, comments=True, posix=True)
+            value = parsed[0] if parsed else ""
+        except ValueError:
+            continue
+        os.environ.setdefault(name, value)
 
 
 def _integer(name: str, default: int) -> int:
@@ -35,6 +62,7 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        load_dotenv()
         database_path = Path(os.getenv("AXYNE_DATABASE", str(cls.database_path)))
         return cls(
             host=os.getenv("AXYNE_HOST", cls.host),
