@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from server.db import initialize
+from server.db import database, initialize
 from server.domain import BackendService, DomainError
 
 
@@ -22,9 +22,25 @@ class ServerDomainTests(unittest.TestCase):
     def test_login_and_authentication(self) -> None:
         session = self.service.login("dev@example.com", "correct horse")
         self.assertEqual(self.service.authenticate(session.token), self.developer["id"])
+        self.assertEqual(session.role, "developer")
+        refreshed = self.service.refresh(session.refresh_token or "")
+        self.assertEqual(self.service.authenticate(refreshed.token), self.developer["id"])
+        with self.assertRaises(DomainError):
+            self.service.refresh(session.refresh_token or "")
+        self.service.revoke_session(session.token)
+        with self.assertRaises(DomainError):
+            self.service.authenticate(session.token)
         with self.assertRaises(DomainError) as error:
             self.service.login("dev@example.com", "wrong password")
         self.assertEqual(error.exception.code, "invalid_credentials")
+
+    def test_suspended_developer_cannot_refresh(self) -> None:
+        session = self.service.login("dev@example.com", "correct horse")
+        with database(self.path) as connection:
+            connection.execute("UPDATE developers SET status = 'suspended' WHERE id = ?", (self.developer["id"],))
+        with self.assertRaises(DomainError) as error:
+            self.service.refresh(session.refresh_token or "")
+        self.assertEqual(error.exception.status, 403)
 
     def test_plugin_version_and_compatibility(self) -> None:
         plugin = self.service.create_plugin(self.developer["id"], "hello", "Hello")

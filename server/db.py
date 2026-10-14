@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS developers (
     email TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
     password_digest TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'developer' CHECK (role IN ('developer', 'admin')),
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -28,10 +29,19 @@ CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     developer_id TEXT NOT NULL REFERENCES developers(id) ON DELETE CASCADE,
     token_digest TEXT NOT NULL UNIQUE,
+    token_kind TEXT NOT NULL DEFAULT 'access' CHECK (token_kind IN ('access', 'refresh')),
     expires_at TEXT NOT NULL,
     revoked_at TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 
 CREATE TABLE IF NOT EXISTS plugins (
     id TEXT PRIMARY KEY,
@@ -146,4 +156,30 @@ def initialize(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with database(path) as connection:
         connection.executescript(SCHEMA)
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(developers)").fetchall()}
+        if "role" not in columns:
+            connection.execute("ALTER TABLE developers ADD COLUMN role TEXT NOT NULL DEFAULT 'developer'")
+        session_columns = {row["name"] for row in connection.execute("PRAGMA table_info(sessions)").fetchall()}
+        if "token_kind" not in session_columns:
+            connection.execute("ALTER TABLE sessions ADD COLUMN token_kind TEXT NOT NULL DEFAULT 'access'")
+        connection.executescript(
+            """
+            CREATE TRIGGER IF NOT EXISTS developers_role_guard_insert
+            BEFORE INSERT ON developers
+            WHEN NEW.role NOT IN ('developer', 'admin')
+            BEGIN SELECT RAISE(ABORT, 'invalid developer role'); END;
+            CREATE TRIGGER IF NOT EXISTS developers_role_guard_update
+            BEFORE UPDATE OF role ON developers
+            WHEN NEW.role NOT IN ('developer', 'admin')
+            BEGIN SELECT RAISE(ABORT, 'invalid developer role'); END;
+            CREATE TRIGGER IF NOT EXISTS sessions_token_kind_guard_insert
+            BEFORE INSERT ON sessions
+            WHEN NEW.token_kind NOT IN ('access', 'refresh')
+            BEGIN SELECT RAISE(ABORT, 'invalid session token kind'); END;
+            CREATE TRIGGER IF NOT EXISTS sessions_token_kind_guard_update
+            BEFORE UPDATE OF token_kind ON sessions
+            WHEN NEW.token_kind NOT IN ('access', 'refresh')
+            BEGIN SELECT RAISE(ABORT, 'invalid session token kind'); END;
+            """
+        )
         connection.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (1)")
