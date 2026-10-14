@@ -47,7 +47,7 @@ python3 -m server
 | `AXYNE_REQUEST_ID_HEADER` | `X-Request-ID` | 요청 ID 헤더 이름 |
 | `AXYNE_MAX_BODY_BYTES` | `5242880` | 요청 본문 최대 크기(바이트) |
 | `AXYNE_PUBLIC_BASE_URL` | `http://127.0.0.1:8080` | OAuth callback URL 생성에 사용할 외부 주소 |
-| `AXYNE_ARTIFACT_SECRET` | 개발용 기본값 | 다운로드·업로드 서명에 사용하는 키 |
+| `AXYNE_ARTIFACT_SECRET` | `development-only-change-me` | 다운로드·업로드 서명에 사용하는 키 |
 | `AXYNE_GITHUB_OAUTH_CLIENT_ID` | 비어 있음 | GitHub OAuth client ID |
 | `AXYNE_GITHUB_OAUTH_CLIENT_SECRET` | 비어 있음 | GitHub OAuth client secret |
 | `AXYNE_GOOGLE_OAUTH_CLIENT_ID` | 비어 있음 | Google OAuth client ID |
@@ -76,7 +76,8 @@ export AXYNE_GOOGLE_OAUTH_CLIENT_ID=...
 export AXYNE_GOOGLE_OAUTH_CLIENT_SECRET=...
 ```
 
-OAuth credential이 설정되지 않은 provider는 `oauth_not_configured` 오류를 반환합니다.
+client ID 또는 client secret 중 하나라도 설정되지 않은 provider는 `oauth_not_configured`
+오류를 반환합니다.
 
 ## 데이터와 아티팩트
 
