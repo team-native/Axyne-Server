@@ -31,6 +31,7 @@ class Settings:
     github_oauth_client_secret: str = ""
     google_oauth_client_id: str = ""
     google_oauth_client_secret: str = ""
+    artifact_secret: str = "development-only-change-me"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -46,6 +47,7 @@ class Settings:
             github_oauth_client_secret=os.getenv("AXYNE_GITHUB_OAUTH_CLIENT_SECRET", ""),
             google_oauth_client_id=os.getenv("AXYNE_GOOGLE_OAUTH_CLIENT_ID", ""),
             google_oauth_client_secret=os.getenv("AXYNE_GOOGLE_OAUTH_CLIENT_SECRET", ""),
+            artifact_secret=os.getenv("AXYNE_ARTIFACT_SECRET", cls.artifact_secret),
         )
 
     def ensure_directories(self) -> None:
