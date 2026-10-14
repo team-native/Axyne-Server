@@ -26,6 +26,11 @@ class Settings:
     database_path: Path = Path("data/axyne.db")
     request_id_header: str = "X-Request-ID"
     max_body_bytes: int = 5 * 1024 * 1024
+    public_base_url: str = "http://127.0.0.1:8080"
+    github_oauth_client_id: str = ""
+    github_oauth_client_secret: str = ""
+    google_oauth_client_id: str = ""
+    google_oauth_client_secret: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -36,6 +41,11 @@ class Settings:
             database_path=database_path,
             request_id_header=os.getenv("AXYNE_REQUEST_ID_HEADER", cls.request_id_header),
             max_body_bytes=_integer("AXYNE_MAX_BODY_BYTES", cls.max_body_bytes),
+            public_base_url=os.getenv("AXYNE_PUBLIC_BASE_URL", cls.public_base_url).rstrip("/"),
+            github_oauth_client_id=os.getenv("AXYNE_GITHUB_OAUTH_CLIENT_ID", ""),
+            github_oauth_client_secret=os.getenv("AXYNE_GITHUB_OAUTH_CLIENT_SECRET", ""),
+            google_oauth_client_id=os.getenv("AXYNE_GOOGLE_OAUTH_CLIENT_ID", ""),
+            google_oauth_client_secret=os.getenv("AXYNE_GOOGLE_OAUTH_CLIENT_SECRET", ""),
         )
 
     def ensure_directories(self) -> None:

@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import secrets
+import urllib.parse
+import urllib.request
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -72,8 +75,9 @@ class DomainError(Exception):
 class BackendService:
     """Transactional application services over the foundation schema."""
 
-    def __init__(self, database_path: Path) -> None:
+    def __init__(self, database_path: Path, oauth_settings: Any = None) -> None:
         self.database_path = database_path
+        self.oauth_settings = oauth_settings
 
     def register_developer(self, email: str, display_name: str, password: str) -> Dict[str, str]:
         if not email or "@" not in email:
@@ -93,7 +97,7 @@ class BackendService:
                 raise
         return {"id": developer_id, "email": email.casefold(), "display_name": display_name.strip(), "role": "developer"}
 
-    def login(self, email: str, password: str, ttl_hours: int = 24) -> Dict[str, Any]:
+    def login(self, email: str, password: str, ttl_hours: int = 24) -> Session:
         with database(self.database_path) as connection:
             row = connection.execute(
                 "SELECT id, password_digest, status, role FROM developers WHERE email = ?", (email.casefold(),)
@@ -126,20 +130,24 @@ class BackendService:
             raise DomainError("expired_session", "Session has expired", 401)
         return row["developer_id"]
 
-    def refresh(self, refresh_token: str) -> Dict[str, Any]:
+    def refresh(self, refresh_token: str) -> Session:
         with database(self.database_path) as connection:
             developer_id = self.authenticate(refresh_token, "refresh")
-            row = connection.execute("SELECT role FROM developers WHERE id = ?", (developer_id,)).fetchone()
+            row = connection.execute("SELECT role, status FROM developers WHERE id = ?", (developer_id,)).fetchone()
             if not row:
                 raise DomainError("developer_not_found", "Developer was not found", 404)
+            if row["status"] != "active":
+                raise DomainError("developer_suspended", "Developer account is suspended", 403)
+            connection.execute("UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE token_digest = ? AND token_kind = 'refresh'", (_token_digest(refresh_token),))
             access = self._issue_session(connection, developer_id, "access", timedelta(hours=24))
             return Session(developer_id, access.token, access.expires_at, "access", row["role"])
 
     def revoke_session(self, token: str) -> None:
         with database(self.database_path) as connection:
-            changed = connection.execute("UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE token_digest = ? AND revoked_at IS NULL", (_token_digest(token),)).rowcount
-            if not changed:
+            row = connection.execute("SELECT developer_id FROM sessions WHERE token_digest = ? AND revoked_at IS NULL", (_token_digest(token),)).fetchone()
+            if not row:
                 raise DomainError("invalid_session", "Session is invalid", 401)
+            connection.execute("UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE developer_id = ? AND revoked_at IS NULL", (row["developer_id"],))
 
     def get_developer(self, developer_id: str) -> Dict[str, Any]:
         with database(self.database_path) as connection:
@@ -149,30 +157,77 @@ class BackendService:
         return dict(row)
 
     def oauth_start(self, provider: str) -> Dict[str, str]:
-        if provider not in {"github", "google"}:
-            raise DomainError("unsupported_oauth_provider", "OAuth provider is not supported", 400)
-        state = secrets.token_urlsafe(24)
-        return {"provider": provider, "state": state, "authorization_url": f"/v1/auth/oauth/{provider}/callback?state={state}"}
+        provider_config = self._oauth_config(provider)
+        if not provider_config["client_id"]:
+            raise DomainError("oauth_not_configured", "OAuth provider is not configured", 503)
+        state = secrets.token_urlsafe(32)
+        expires = _now() + timedelta(minutes=10)
+        with database(self.database_path) as connection:
+            connection.execute("INSERT INTO oauth_states(state, provider, expires_at) VALUES (?, ?, ?)", (state, provider, _stamp(expires)))
+        redirect_uri = self._oauth_redirect_uri(provider)
+        query = urllib.parse.urlencode({"client_id": provider_config["client_id"], "redirect_uri": redirect_uri, "response_type": "code", "scope": provider_config["scope"], "state": state})
+        return {"provider": provider, "state": state, "authorization_url": f"{provider_config['authorize_url']}?{query}"}
 
-    def oauth_callback(self, provider: str, code: str, email: str = "", display_name: str = "") -> Dict[str, Any]:
-        if provider not in {"github", "google"}:
-            raise DomainError("unsupported_oauth_provider", "OAuth provider is not supported", 400)
-        if not code:
-            raise DomainError("missing_oauth_code", "OAuth code is required", 400)
+    def _oauth_config(self, provider: str) -> Dict[str, str]:
+        settings = self.oauth_settings
+        if provider == "github":
+            return {"client_id": getattr(settings, "github_oauth_client_id", os.getenv("AXYNE_GITHUB_OAUTH_CLIENT_ID", "")), "client_secret": getattr(settings, "github_oauth_client_secret", os.getenv("AXYNE_GITHUB_OAUTH_CLIENT_SECRET", "")), "authorize_url": "https://github.com/login/oauth/authorize", "token_url": "https://github.com/login/oauth/access_token", "user_url": "https://api.github.com/user", "scope": "read:user user:email"}
+        if provider == "google":
+            return {"client_id": getattr(settings, "google_oauth_client_id", os.getenv("AXYNE_GOOGLE_OAUTH_CLIENT_ID", "")), "client_secret": getattr(settings, "google_oauth_client_secret", os.getenv("AXYNE_GOOGLE_OAUTH_CLIENT_SECRET", "")), "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth", "token_url": "https://oauth2.googleapis.com/token", "user_url": "https://openidconnect.googleapis.com/v1/userinfo", "scope": "openid email profile"}
+        raise DomainError("unsupported_oauth_provider", "OAuth provider is not supported", 400)
+
+    def _oauth_redirect_uri(self, provider: str) -> str:
+        base = getattr(self.oauth_settings, "public_base_url", os.getenv("AXYNE_PUBLIC_BASE_URL", "http://127.0.0.1:8080")).rstrip("/")
+        return f"{base}/v1/auth/oauth/{provider}/callback"
+
+    def _oauth_identity(self, provider: str, code: str, state: str) -> Dict[str, str]:
+        config = self._oauth_config(provider)
+        with database(self.database_path) as connection:
+            state_row = connection.execute("SELECT provider, expires_at FROM oauth_states WHERE state = ?", (state,)).fetchone()
+            connection.execute("DELETE FROM oauth_states WHERE state = ?", (state,))
+        if not state_row or state_row["provider"] != provider or datetime.fromisoformat(state_row["expires_at"]) <= _now():
+            raise DomainError("invalid_oauth_state", "OAuth state is invalid or expired", 400)
+        form = urllib.parse.urlencode({"client_id": config["client_id"], "client_secret": config["client_secret"], "code": code, "redirect_uri": self._oauth_redirect_uri(provider)}).encode()
+        token_request = urllib.request.Request(config["token_url"], data=form, headers={"Accept": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(token_request, timeout=10) as response:
+                token_payload = json.loads(response.read().decode("utf-8"))
+            access_token = token_payload.get("access_token", "")
+            if not access_token:
+                raise DomainError("oauth_token_exchange_failed", "OAuth token exchange failed", 502)
+            user_request = urllib.request.Request(config["user_url"], headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"})
+            with urllib.request.urlopen(user_request, timeout=10) as response:
+                identity = json.loads(response.read().decode("utf-8"))
+        except DomainError:
+            raise
+        except Exception as exc:
+            raise DomainError("oauth_provider_unavailable", "OAuth provider is unavailable", 502) from exc
+        email = identity.get("email", "")
         if not email or "@" not in email:
-            raise DomainError("oauth_identity_required", "OAuth identity email is required", 400)
+            raise DomainError("oauth_email_unavailable", "OAuth provider did not return a verified email", 400)
+        return {"email": email, "display_name": identity.get("name") or identity.get("login") or email.split("@", 1)[0]}
+
+    def oauth_callback(self, provider: str, code: str, state: str) -> Session:
+        if not code or not state:
+            raise DomainError("missing_oauth_parameters", "OAuth code and state are required", 400)
+        identity = self._oauth_identity(provider, code, state)
+        email, display_name = identity["email"], identity["display_name"]
         try:
             with database(self.database_path) as connection:
-                row = connection.execute("SELECT id, role FROM developers WHERE email = ?", (email.casefold(),)).fetchone()
+                row = connection.execute("SELECT id, role, status FROM developers WHERE email = ?", (email.casefold(),)).fetchone()
+                if row and row["status"] != "active":
+                    raise DomainError("developer_suspended", "Developer account is suspended", 403)
                 if not row:
                     developer_id = str(uuid.uuid4())
-                    connection.execute("INSERT INTO developers(id, email, display_name, password_digest) VALUES (?, ?, ?, ?)", (developer_id, email.casefold(), display_name or email.split("@", 1)[0], _password_digest(secrets.token_urlsafe(32))))
+                    connection.execute("INSERT INTO developers(id, email, display_name, password_digest) VALUES (?, ?, ?, ?)", (developer_id, email.casefold(), display_name, _password_digest(secrets.token_urlsafe(32))))
                     role = "developer"
                 else:
                     developer_id, role = row["id"], row["role"]
                 access = self._issue_session(connection, developer_id, "access", timedelta(hours=24))
                 refresh = self._issue_session(connection, developer_id, "refresh", timedelta(days=30))
                 return Session(developer_id, access.token, access.expires_at, "access", role, refresh.token, refresh.expires_at)
+        except DomainError:
+            raise
         except Exception as exc:
             if "UNIQUE constraint failed" in str(exc):
                 raise DomainError("email_taken", "Email is already registered", 409) from exc

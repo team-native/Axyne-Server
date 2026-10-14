@@ -21,7 +21,7 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         max_body_bytes = settings.max_body_bytes
         request_id_header = settings.request_id_header
 
-    domain = BackendService(settings.database_path)
+    domain = BackendService(settings.database_path, oauth_settings=settings)
     distribution = DistributionService(settings.database_path, LocalArtifactStorage(settings.database_path.parent / "artifacts"))
 
     def domain_call(call):
@@ -68,8 +68,7 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
     def oauth_callback(request: Request) -> tuple[int, dict[str, object]]:
         provider = request.handler.path.split("/oauth/", 1)[1].split("/", 1)[0]
         query = parse_qs(urlsplit(request.handler.path).query)
-        body = request.json()
-        result = domain_call(lambda: domain.oauth_callback(provider, query.get("code", [body.get("code", "")])[0], body.get("email", ""), body.get("display_name", "")))
+        result = domain_call(lambda: domain.oauth_callback(provider, query.get("code", [""])[0], query.get("state", [""])[0]))
         return HTTPStatus.OK, {"data": result.as_dict()}
 
     def create_plugin(request: Request) -> tuple[int, dict[str, object]]:

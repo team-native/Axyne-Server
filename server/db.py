@@ -35,6 +35,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS oauth_states (
+    state TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+
 CREATE TABLE IF NOT EXISTS plugins (
     id TEXT PRIMARY KEY,
     slug TEXT NOT NULL UNIQUE,
@@ -154,4 +162,24 @@ def initialize(path: Path) -> None:
         session_columns = {row["name"] for row in connection.execute("PRAGMA table_info(sessions)").fetchall()}
         if "token_kind" not in session_columns:
             connection.execute("ALTER TABLE sessions ADD COLUMN token_kind TEXT NOT NULL DEFAULT 'access'")
+        connection.executescript(
+            """
+            CREATE TRIGGER IF NOT EXISTS developers_role_guard_insert
+            BEFORE INSERT ON developers
+            WHEN NEW.role NOT IN ('developer', 'admin')
+            BEGIN SELECT RAISE(ABORT, 'invalid developer role'); END;
+            CREATE TRIGGER IF NOT EXISTS developers_role_guard_update
+            BEFORE UPDATE OF role ON developers
+            WHEN NEW.role NOT IN ('developer', 'admin')
+            BEGIN SELECT RAISE(ABORT, 'invalid developer role'); END;
+            CREATE TRIGGER IF NOT EXISTS sessions_token_kind_guard_insert
+            BEFORE INSERT ON sessions
+            WHEN NEW.token_kind NOT IN ('access', 'refresh')
+            BEGIN SELECT RAISE(ABORT, 'invalid session token kind'); END;
+            CREATE TRIGGER IF NOT EXISTS sessions_token_kind_guard_update
+            BEFORE UPDATE OF token_kind ON sessions
+            WHEN NEW.token_kind NOT IN ('access', 'refresh')
+            BEGIN SELECT RAISE(ABORT, 'invalid session token kind'); END;
+            """
+        )
         connection.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (1)")
