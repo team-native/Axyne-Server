@@ -76,8 +76,8 @@ export AXYNE_GOOGLE_OAUTH_CLIENT_ID=...
 export AXYNE_GOOGLE_OAUTH_CLIENT_SECRET=...
 ```
 
-client ID 또는 client secret 중 하나라도 설정되지 않은 provider는 `oauth_not_configured`
-오류를 반환합니다.
+client ID 또는 client secret 중 하나라도 설정되지 않은 provider는
+`oauth_not_configured` 오류를 반환합니다.
 
 ## 데이터와 아티팩트
 
