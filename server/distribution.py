@@ -106,6 +106,13 @@ class DistributionService:
             raise DomainError("expired_download_token", "Download token has expired", 401)
         return self.storage.get(payload["key"]), payload["sha256"]
 
+    def download_version(self, version_id: str) -> Tuple[bytes, str]:
+        with database(self.database_path) as connection:
+            row = connection.execute("SELECT storage_key, sha256, status FROM plugin_versions WHERE id = ?", (version_id,)).fetchone()
+        if not row or row["status"] != "published" or not row["storage_key"]:
+            raise DomainError("artifact_unavailable", "Published artifact is not available", 404)
+        return self.storage.get(row["storage_key"]), row["sha256"]
+
     def search_plugins(self, query: str = "", page: int = 1, page_size: int = 20) -> Dict[str, Any]:
         page = max(page, 1)
         page_size = min(max(page_size, 1), 100)

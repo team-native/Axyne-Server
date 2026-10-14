@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,6 +56,12 @@ class ApiHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         self._dispatch("POST")
 
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._dispatch("PATCH")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
+
     def do_OPTIONS(self) -> None:  # noqa: N802
         self._write(HTTPStatus.NO_CONTENT, {})
 
@@ -68,7 +75,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._write_error(ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body_too_large", "Request body is too large"), request_id)
             return
         body = self.rfile.read(content_length) if content_length else b""
-        route = self.routes.get((method, self.path.split("?", 1)[0]))
+        if self.path.startswith("/api/"):
+            self.path = self.path[4:]
+        path = self.path.split("?", 1)[0]
+        route = self.routes.get((method, path))
+        if route is None:
+            wildcard_routes = sorted(self.routes.items(), key=lambda item: len(item[0][1]), reverse=True)
+            for (route_method, route_path), candidate in wildcard_routes:
+                pattern = "^" + re.escape(route_path).replace(r"\*", "[^/]+") + "$"
+                if route_method == method and "*" in route_path and re.match(pattern, path):
+                    route = candidate
+                    break
         try:
             if route is None:
                 raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "Route not found")

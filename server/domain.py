@@ -301,6 +301,15 @@ class BackendService:
             connection.execute("UPDATE plugin_versions SET status = 'published' WHERE id = ?", (version_id,))
             connection.execute("UPDATE plugins SET status = 'published', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (row["id"],))
 
+    def publish_plugin_version_ref(self, actor_id: str, plugin_ref: str, version: str) -> None:
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            self._require_owner(connection, plugin["id"], actor_id)
+            row = connection.execute("SELECT id FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
+            if not row:
+                raise DomainError("version_not_found", "Plugin version was not found", 404)
+        self.publish_plugin_version(actor_id, row["id"])
+
     def publish_ide_release(
         self,
         version: str,
@@ -353,6 +362,115 @@ class BackendService:
                 continue
             result.append({"slug": row["slug"], "name": row["name"], "version": row["version"], "channel": row["channel"]})
         return result
+
+    def plugin_compatibility(self, plugin_ref: str, ide_version: str, platform: str, channel: str = "stable") -> Dict[str, Any]:
+        plugin = self.get_plugin(plugin_ref, include_versions=False)
+        matches = [item for item in self.compatible_plugins(ide_version, platform, channel) if item["slug"] == plugin["slug"]]
+        return {"plugin_id": plugin["id"], "slug": plugin["slug"], "compatible": bool(matches), "versions": matches}
+
+    def list_plugins(self, query: str = "", category: str = "", page: int = 1, page_size: int = 20) -> Dict[str, Any]:
+        page = max(page, 1)
+        page_size = min(max(page_size, 1), 100)
+        pattern = f"%{query}%"
+        clauses = ["p.status = 'published'", "(p.name LIKE ? OR p.slug LIKE ? OR p.description LIKE ?)"]
+        values: List[Any] = [pattern, pattern, pattern]
+        if category:
+            clauses.append("p.category = ?")
+            values.append(category)
+        where = " AND ".join(clauses)
+        with database(self.database_path) as connection:
+            total = connection.execute(f"SELECT COUNT(*) FROM plugins p WHERE {where}", values).fetchone()[0]
+            rows = connection.execute(
+                f"SELECT p.id, p.slug, p.name, p.description, p.category, p.license, p.updated_at FROM plugins p WHERE {where} ORDER BY p.name LIMIT ? OFFSET ?",
+                values + [page_size, (page - 1) * page_size],
+            ).fetchall()
+        return {"items": [dict(row) for row in rows], "page": page, "page_size": page_size, "total": total}
+
+    def get_plugin(self, plugin_ref: str, include_versions: bool = True) -> Dict[str, Any]:
+        with database(self.database_path) as connection:
+            plugin = connection.execute("SELECT id, slug, name, description, category, license, status, owner_id, created_at, updated_at FROM plugins WHERE id = ? OR slug = ?", (plugin_ref, plugin_ref)).fetchone()
+            if not plugin:
+                raise DomainError("plugin_not_found", "Plugin was not found", 404)
+            result = dict(plugin)
+            if include_versions:
+                versions = connection.execute("SELECT id, version, channel, status, min_ide_version, max_ide_version, platforms_json, changelog, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ? ORDER BY created_at DESC", (plugin["id"],)).fetchall()
+                result["versions"] = [self._version_dict(row) for row in versions]
+            return result
+
+    def update_plugin(self, actor_id: str, plugin_ref: str, fields: Dict[str, Any]) -> Dict[str, Any]:
+        allowed = {key: fields[key] for key in ("name", "description", "category", "license") if key in fields}
+        if not allowed:
+            raise DomainError("no_updates", "At least one editable field is required", 400)
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            self._require_owner(connection, plugin["id"], actor_id)
+            assignments = ", ".join(f"{key} = ?" for key in allowed)
+            connection.execute(f"UPDATE plugins SET {assignments}, updated_at = CURRENT_TIMESTAMP WHERE id = ?", list(allowed.values()) + [plugin["id"]])
+        return self.get_plugin(plugin["id"], include_versions=False)
+
+    def list_developer_plugins(self, actor_id: str, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
+        page = max(page, 1)
+        page_size = min(max(page_size, 1), 100)
+        with database(self.database_path) as connection:
+            total = connection.execute("SELECT COUNT(*) FROM plugins WHERE owner_id = ?", (actor_id,)).fetchone()[0]
+            rows = connection.execute("SELECT id, slug, name, description, category, license, status, created_at, updated_at FROM plugins WHERE owner_id = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?", (actor_id, page_size, (page - 1) * page_size)).fetchall()
+        return {"items": [dict(row) for row in rows], "page": page, "page_size": page_size, "total": total}
+
+    def list_plugin_versions(self, plugin_ref: str, actor_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            if actor_id != plugin["owner_id"] and plugin["status"] != "published":
+                raise DomainError("forbidden", "Published plugin access is required", 403)
+            rows = connection.execute("SELECT id, version, channel, status, min_ide_version, max_ide_version, platforms_json, changelog, storage_key, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ? ORDER BY created_at DESC", (plugin["id"],)).fetchall()
+            return [self._version_dict(row) for row in rows]
+
+    def get_plugin_version(self, plugin_ref: str, version: str, actor_id: Optional[str] = None) -> Dict[str, Any]:
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            row = connection.execute("SELECT * FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
+            if not row:
+                raise DomainError("version_not_found", "Plugin version was not found", 404)
+            if actor_id != plugin["owner_id"] and (plugin["status"] != "published" or row["status"] != "published"):
+                raise DomainError("forbidden", "Published version access is required", 403)
+            return self._version_dict(row)
+
+    def delete_plugin_version(self, actor_id: str, plugin_ref: str, version: str) -> None:
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            self._require_owner(connection, plugin["id"], actor_id)
+            row = connection.execute("SELECT id, status FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
+            if not row:
+                raise DomainError("version_not_found", "Plugin version was not found", 404)
+            if row["status"] == "published":
+                raise DomainError("published_version_immutable", "Published versions cannot be deleted", 409)
+            connection.execute("DELETE FROM plugin_versions WHERE id = ?", (row["id"],))
+
+    def plugin_stats(self, actor_id: str, plugin_ref: str) -> Dict[str, Any]:
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            self._require_owner(connection, plugin["id"], actor_id)
+            versions = connection.execute("SELECT COUNT(*) FROM plugin_versions WHERE plugin_id = ?", (plugin["id"],)).fetchone()[0]
+            downloads = connection.execute("SELECT COUNT(*) FROM download_events e JOIN plugin_versions v ON e.resource_type = 'plugin_version' AND e.resource_id = v.id WHERE v.plugin_id = ?", (plugin["id"],)).fetchone()[0]
+        return {"plugin_id": plugin["id"], "slug": plugin["slug"], "version_count": versions, "download_count": downloads}
+
+    def plugin_categories(self) -> List[str]:
+        with database(self.database_path) as connection:
+            rows = connection.execute("SELECT DISTINCT category FROM plugins WHERE status = 'published' AND category <> '' ORDER BY category").fetchall()
+        return [row[0] for row in rows]
+
+    @staticmethod
+    def _version_dict(row: Any) -> Dict[str, Any]:
+        value = dict(row)
+        if "platforms_json" in value:
+            value["platforms"] = json.loads(value.pop("platforms_json") or "[]")
+        return value
+
+    @staticmethod
+    def _plugin_row(connection: Any, plugin_ref: str) -> Any:
+        row = connection.execute("SELECT * FROM plugins WHERE id = ? OR slug = ?", (plugin_ref, plugin_ref)).fetchone()
+        if not row:
+            raise DomainError("plugin_not_found", "Plugin was not found", 404)
+        return row
 
     @staticmethod
     def _require_developer(connection: Any, developer_id: str) -> None:
