@@ -156,6 +156,173 @@ class BackendService:
             raise DomainError("developer_not_found", "Developer was not found", 404)
         return dict(row)
 
+    def require_role(self, developer_id: str, *roles: str) -> Dict[str, Any]:
+        with database(self.database_path) as connection:
+            return self._require_role(connection, developer_id, *roles)
+
+    def admin_stats(self, actor_id: str) -> Dict[str, int]:
+        self.require_role(actor_id, "admin")
+        with database(self.database_path) as connection:
+            return {
+                "developers": connection.execute("SELECT COUNT(*) FROM developers").fetchone()[0],
+                "plugins": connection.execute("SELECT COUNT(*) FROM plugins").fetchone()[0],
+                "published_plugins": connection.execute("SELECT COUNT(*) FROM plugins WHERE status = 'published'").fetchone()[0],
+                "plugin_versions": connection.execute("SELECT COUNT(*) FROM plugin_versions").fetchone()[0],
+                "reports_open": connection.execute("SELECT COUNT(*) FROM reports WHERE status IN ('open', 'reviewing')").fetchone()[0],
+                "downloads": connection.execute("SELECT COUNT(*) FROM download_events").fetchone()[0],
+                "releases": connection.execute("SELECT COUNT(*) FROM ide_releases").fetchone()[0],
+            }
+
+    def audit_logs(self, actor_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+        self.require_role(actor_id, "admin")
+        with database(self.database_path) as connection:
+            rows = connection.execute("SELECT id, actor_id, action, resource_type, resource_id, request_id, metadata_json, created_at FROM audit_logs ORDER BY created_at DESC LIMIT ?", (min(max(limit, 1), 500),)).fetchall()
+        result = []
+        for row in rows:
+            value = dict(row)
+            value["metadata"] = json.loads(value.pop("metadata_json") or "{}")
+            result.append(value)
+        return result
+
+    def list_reports(self, actor_id: str, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        self.require_role(actor_id, "admin")
+        with database(self.database_path) as connection:
+            if status:
+                rows = connection.execute("SELECT * FROM reports WHERE status = ? ORDER BY created_at DESC", (status,)).fetchall()
+            else:
+                rows = connection.execute("SELECT * FROM reports ORDER BY created_at DESC").fetchall()
+        return [dict(row) for row in rows]
+
+    def get_report(self, actor_id: str, report_id: str) -> Dict[str, Any]:
+        self.require_role(actor_id, "admin")
+        with database(self.database_path) as connection:
+            row = connection.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
+        if not row:
+            raise DomainError("report_not_found", "Report was not found", 404)
+        return dict(row)
+
+    def update_report(self, actor_id: str, report_id: str, status: str, resolution: str = "") -> Dict[str, Any]:
+        self.require_role(actor_id, "admin")
+        if status not in {"open", "reviewing", "resolved", "rejected"}:
+            raise DomainError("invalid_report_status", "Report status is invalid", 400)
+        if status in {"resolved", "rejected"} and not resolution.strip():
+            raise DomainError("missing_resolution", "A resolution is required", 400)
+        with database(self.database_path) as connection:
+            current = connection.execute("SELECT status FROM reports WHERE id = ?", (report_id,)).fetchone()
+            if not current:
+                raise DomainError("report_not_found", "Report was not found", 404)
+            allowed = {"open": {"open", "reviewing"}, "reviewing": {"reviewing", "resolved", "rejected"}, "resolved": {"resolved"}, "rejected": {"rejected"}}
+            if status not in allowed[current["status"]]:
+                raise DomainError("invalid_report_transition", "Report status transition is not allowed", 409)
+            connection.execute("UPDATE reports SET status = ?, resolution = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (status, resolution, report_id))
+            self._audit(connection, actor_id, "report_status", "report", report_id, {"status": status})
+            row = connection.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
+        return dict(row)
+
+    def approve_version(self, actor_id: str, plugin_ref: str, version: str) -> None:
+        self.require_role(actor_id, "admin")
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            row = connection.execute("SELECT id, status, storage_key FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
+            if not row:
+                raise DomainError("version_not_found", "Plugin version was not found", 404)
+            if row["status"] != "pending" or not row["storage_key"]:
+                raise DomainError("invalid_version_transition", "Only pending versions with an artifact can be approved", 409)
+            connection.execute("UPDATE plugin_versions SET status = 'published' WHERE id = ?", (row["id"],))
+            connection.execute("UPDATE plugins SET status = 'published', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (plugin["id"],))
+            self._audit(connection, actor_id, "approve", "plugin_version", row["id"], {})
+
+    def reject_version(self, actor_id: str, plugin_ref: str, version: str, reason: str = "") -> None:
+        self.require_role(actor_id, "admin")
+        if not reason.strip():
+            raise DomainError("missing_rejection_reason", "A rejection reason is required", 400)
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            row = connection.execute("SELECT id, status FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
+            if not row:
+                raise DomainError("version_not_found", "Plugin version was not found", 404)
+            if row["status"] != "pending":
+                raise DomainError("invalid_version_transition", "Only pending versions can be rejected", 409)
+            connection.execute("UPDATE plugin_versions SET status = 'blocked' WHERE id = ?", (row["id"],))
+            self._audit(connection, actor_id, "reject", "plugin_version", row["id"], {"reason": reason})
+
+    def set_plugin_blocked(self, actor_id: str, plugin_ref: str, blocked: bool, reason: str = "") -> None:
+        self.require_role(actor_id, "admin")
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            status = "blocked" if blocked else ("published" if connection.execute("SELECT 1 FROM plugin_versions WHERE plugin_id = ? AND status = 'published' LIMIT 1", (plugin["id"],)).fetchone() else "draft")
+            connection.execute("UPDATE plugins SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (status, plugin["id"]))
+            if blocked:
+                connection.execute("UPDATE plugin_versions SET status = 'blocked' WHERE plugin_id = ?", (plugin["id"],))
+            self._audit(connection, actor_id, "block" if blocked else "unblock", "plugin", plugin["id"], {"reason": reason})
+
+    def create_ide_release(self, actor_id: str, version: str, platform: str, architecture: str, channel: str = "stable", changelog: str = "") -> Dict[str, Any]:
+        self.require_role(actor_id, "admin")
+        release_id = str(uuid.uuid4())
+        with database(self.database_path) as connection:
+            try:
+                connection.execute("INSERT INTO ide_releases(id, version, channel, platform, architecture, changelog, status) VALUES (?, ?, ?, ?, ?, ?, 'draft')", (release_id, version, channel, platform, architecture, changelog))
+            except Exception as exc:
+                if "UNIQUE constraint failed" in str(exc):
+                    raise DomainError("release_exists", "Release version already exists", 409) from exc
+                raise
+            self._audit(connection, actor_id, "create", "ide_release", release_id, {"version": version})
+        return {"id": release_id, "version": version, "channel": channel, "platform": platform, "architecture": architecture, "status": "draft"}
+
+    def get_ide_release(self, version: str, include_unpublished: bool = False, actor_id: Optional[str] = None) -> Dict[str, Any]:
+        with database(self.database_path) as connection:
+            row = connection.execute("SELECT * FROM ide_releases WHERE version = ?", (version,)).fetchone()
+        if not row or (row["status"] != "published" and not include_unpublished):
+            raise DomainError("release_not_found", "Release was not found", 404)
+        return dict(row)
+
+    def publish_ide_release_admin(self, actor_id: str, version: str) -> Dict[str, Any]:
+        self.require_role(actor_id, "admin")
+        with database(self.database_path) as connection:
+            row = connection.execute("SELECT id, status, storage_key FROM ide_releases WHERE version = ?", (version,)).fetchone()
+            if not row:
+                raise DomainError("release_not_found", "Release was not found", 404)
+            if row["status"] != "draft" or not row["storage_key"]:
+                raise DomainError("invalid_release_transition", "Only draft releases with an artifact can be published", 409)
+            connection.execute("UPDATE ide_releases SET status = 'published' WHERE version = ?", (version,))
+            self._audit(connection, actor_id, "publish", "ide_release", version, {})
+        return self.get_ide_release(version, include_unpublished=True)
+
+    def withdraw_ide_release(self, actor_id: str, version: str) -> None:
+        self.require_role(actor_id, "admin")
+        with database(self.database_path) as connection:
+            changed = connection.execute("UPDATE ide_releases SET status = 'disabled' WHERE version = ?", (version,)).rowcount
+            if not changed:
+                raise DomainError("release_not_found", "Release was not found", 404)
+            self._audit(connection, actor_id, "withdraw", "ide_release", version, {})
+
+    def latest_release(self, channel: str = "stable", platform: Optional[str] = None) -> Dict[str, Any]:
+        with database(self.database_path) as connection:
+            clauses = ["status = 'published'", "channel = ?"]
+            values: List[Any] = [channel]
+            if platform:
+                clauses.append("platform = ?")
+                values.append(platform)
+            rows = connection.execute(f"SELECT * FROM ide_releases WHERE {' AND '.join(clauses)}", values).fetchall()
+        if not rows:
+            raise DomainError("release_not_found", "No matching release was found", 404)
+        return dict(max(rows, key=lambda row: self._version_key(row["version"])))
+
+    @staticmethod
+    def _version_key(value: str) -> tuple[int, int, int, str]:
+        parts = value.split("-", 1)
+        numbers = [int(piece) if piece.isdigit() else 0 for piece in parts[0].split(".")[:3]]
+        numbers += [0] * (3 - len(numbers))
+        return numbers[0], numbers[1], numbers[2], parts[1] if len(parts) > 1 else ""
+
+    def update_check(self, current_version: str, channel: str = "stable", platform: Optional[str] = None) -> Dict[str, Any]:
+        latest = self.latest_release(channel, platform)
+        return {"update_available": self._compare_versions(latest["version"], current_version) > 0, "current_version": current_version, "latest": latest}
+
+    @staticmethod
+    def _audit(connection: Any, actor_id: str, action: str, resource_type: str, resource_id: str, metadata: Dict[str, Any]) -> None:
+        connection.execute("INSERT INTO audit_logs(id, actor_id, action, resource_type, resource_id, metadata_json) VALUES (?, ?, ?, ?, ?, ?)", (str(uuid.uuid4()), actor_id, action, resource_type, resource_id, json.dumps(metadata)))
+
     def oauth_start(self, provider: str) -> Dict[str, str]:
         provider_config = self._oauth_config(provider)
         if not provider_config["client_id"]:
@@ -234,7 +401,7 @@ class BackendService:
             raise
 
     @staticmethod
-    def require_role(connection: Any, developer_id: str, *roles: str) -> Dict[str, Any]:
+    def _require_role(connection: Any, developer_id: str, *roles: str) -> Dict[str, Any]:
         row = connection.execute("SELECT id, email, display_name, role, status FROM developers WHERE id = ?", (developer_id,)).fetchone()
         if not row or row["status"] != "active":
             raise DomainError("developer_not_found", "Developer was not found", 404)
@@ -309,6 +476,18 @@ class BackendService:
             if not row:
                 raise DomainError("version_not_found", "Plugin version was not found", 404)
         self.publish_plugin_version(actor_id, row["id"])
+
+    def request_plugin_version_publish(self, actor_id: str, plugin_ref: str, version: str) -> None:
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            self._require_owner(connection, plugin["id"], actor_id)
+            row = connection.execute("SELECT id, status, storage_key FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
+            if not row:
+                raise DomainError("version_not_found", "Plugin version was not found", 404)
+            if row["status"] not in {"draft", "pending"} or not row["storage_key"]:
+                raise DomainError("invalid_version_transition", "Only an uploaded draft version can be submitted", 409)
+            connection.execute("UPDATE plugin_versions SET status = 'pending' WHERE id = ?", (row["id"],))
+            connection.execute("UPDATE plugins SET status = 'pending', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (plugin["id"],))
 
     def publish_ide_release(
         self,

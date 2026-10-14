@@ -56,6 +56,11 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
             raise ApiError(HTTPStatus.UNAUTHORIZED, "missing_token", "Bearer token is required")
         return domain_call(lambda: domain.authenticate(token))
 
+    def current_admin(request: Request) -> str:
+        actor = current_developer(request)
+        domain_call(lambda: domain.require_role(actor, "admin"))
+        return actor
+
     def auth_refresh(request: Request) -> tuple[int, dict[str, object]]:
         body = request.json()
         result = domain_call(lambda: domain.refresh(body.get("refresh_token", "")))
@@ -72,7 +77,7 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         return HTTPStatus.OK, {"data": domain_call(lambda: domain.get_developer(current_developer(request)))}
 
     def oauth_start(request: Request) -> tuple[int, dict[str, object]]:
-        provider = request.handler.path.rsplit("/", 1)[-1]
+        provider = urlsplit(request.handler.path).path.rsplit("/", 1)[-1]
         return HTTPStatus.OK, {"data": domain_call(lambda: domain.oauth_start(provider))}
 
     def oauth_callback(request: Request) -> tuple[int, dict[str, object]]:
@@ -128,12 +133,20 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
     def upload(request: Request) -> tuple[int, dict[str, object]]:
         actor = current_developer(request)
         body = request.json()
+        query = parse_qs(urlsplit(request.handler.path).query)
+        upload_token = query.get("upload_token", [body.get("upload_token", "")])[0]
+        plugin_slug = body.get("plugin_slug", "")
+        version = body.get("version", "")
+        if upload_token:
+            payload = domain_call(lambda: distribution.decode_upload_token(upload_token))
+            domain_call(lambda: distribution.validate_upload_token(upload_token, "plugin", actor, payload["resource"], payload["version"]))
+            plugin_slug, version = payload["resource"], payload["version"]
         encoded = body.get("content_base64", "")
         try:
             content = base64.b64decode(encoded, validate=True)
         except (ValueError, binascii.Error) as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, "invalid_content", "content_base64 must be valid base64") from exc
-        result = domain_call(lambda: distribution.upload_plugin_package(actor, body.get("plugin_slug", ""), body.get("version", ""), content))
+        result = domain_call(lambda: distribution.upload_plugin_package(actor, plugin_slug, version, content))
         return HTTPStatus.CREATED, {"data": result}
 
     def publish(request: Request) -> tuple[int, dict[str, object]]:
@@ -192,8 +205,8 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
 
     def developer_publish(request: Request) -> tuple[int, dict[str, object]]:
         segments = path_parts(request)
-        domain_call(lambda: domain.publish_plugin_version_ref(current_developer(request), segments[3], segments[5]))
-        return HTTPStatus.OK, {"data": {"status": "published", "plugin_id": segments[3], "version": segments[5]}}
+        domain_call(lambda: domain.request_plugin_version_publish(current_developer(request), segments[3], segments[5]))
+        return HTTPStatus.OK, {"data": {"status": "pending", "plugin_id": segments[3], "version": segments[5]}}
 
     def report_plugin(request: Request) -> tuple[int, dict[str, object]]:
         segments = path_parts(request)
@@ -227,6 +240,106 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         if not ide_version or not platform:
             raise ApiError(HTTPStatus.BAD_REQUEST, "missing_compatibility_input", "ide_version and platform are required")
         return HTTPStatus.OK, {"data": domain_call(lambda: domain.plugin_compatibility(segments[2], ide_version, platform, query.get("channel", ["stable"])[0]))}
+
+    def admin_stats(request: Request) -> tuple[int, dict[str, object]]:
+        return HTTPStatus.OK, {"data": domain_call(lambda: domain.admin_stats(current_admin(request)))}
+
+    def admin_audit_logs(request: Request) -> tuple[int, dict[str, object]]:
+        return HTTPStatus.OK, {"data": domain_call(lambda: domain.audit_logs(current_admin(request), query_int(request, "limit", 100)))}
+
+    def admin_reports(request: Request) -> tuple[int, dict[str, object]]:
+        actor = current_admin(request)
+        segments = path_parts(request)
+        if len(segments) > 3:
+            if request.handler.command == "PATCH":
+                body = request.json()
+                result = domain_call(lambda: domain.update_report(actor, segments[3], body.get("status", ""), body.get("resolution", "")))
+            else:
+                result = domain_call(lambda: domain.get_report(actor, segments[3]))
+            return HTTPStatus.OK, {"data": result}
+        query = parse_qs(urlsplit(request.handler.path).query)
+        return HTTPStatus.OK, {"data": domain_call(lambda: domain.list_reports(actor, query.get("status", [None])[0]))}
+
+    def admin_version_moderation(request: Request) -> tuple[int, dict[str, object]]:
+        actor = current_admin(request)
+        segments = path_parts(request)
+        body = request.json()
+        action = segments[6]
+        if action == "approve":
+            domain_call(lambda: domain.approve_version(actor, segments[3], segments[5]))
+        else:
+            domain_call(lambda: domain.reject_version(actor, segments[3], segments[5], body.get("reason", "")))
+        return HTTPStatus.OK, {"data": {"status": action, "plugin_id": segments[3], "version": segments[5]}}
+
+    def admin_plugin_block(request: Request) -> tuple[int, dict[str, object]]:
+        actor = current_admin(request)
+        segments = path_parts(request)
+        body = request.json()
+        blocked = segments[4] == "block"
+        domain_call(lambda: domain.set_plugin_blocked(actor, segments[3], blocked, body.get("reason", "")))
+        return HTTPStatus.OK, {"data": {"status": "blocked" if blocked else "unblocked", "plugin_id": segments[3]}}
+
+    def admin_releases(request: Request) -> tuple[int, dict[str, object]]:
+        actor = current_admin(request)
+        segments = path_parts(request)
+        if len(segments) == 3 and request.handler.command == "POST":
+            body = request.json()
+            result = domain_call(lambda: domain.create_ide_release(actor, body.get("version", ""), body.get("platform", ""), body.get("architecture", ""), body.get("channel", "stable"), body.get("changelog", "")))
+            return HTTPStatus.CREATED, {"data": result}
+        version = segments[3]
+        action = segments[4] if len(segments) > 4 else ""
+        if action == "publish":
+            return HTTPStatus.OK, {"data": domain_call(lambda: domain.publish_ide_release_admin(actor, version))}
+        if action == "withdraw":
+            domain_call(lambda: domain.withdraw_ide_release(actor, version))
+            return HTTPStatus.OK, {"data": {"version": version, "status": "disabled"}}
+        if action == "artifacts" and len(segments) > 5 and segments[5] == "upload-url":
+            domain_call(lambda: domain.get_ide_release(version, include_unpublished=True, actor_id=actor))
+            token = distribution.issue_upload_token("release", actor, version, version)
+            return HTTPStatus.OK, {"data": {"upload_url": f"/v1/admin/releases/{version}/artifacts?upload_token={token}", "upload_token": token, "method": "POST", "expires_in": 300}}
+        if action == "artifacts" and request.handler.command == "POST":
+            body = request.json()
+            query = parse_qs(urlsplit(request.handler.path).query)
+            upload_token = query.get("upload_token", [body.get("upload_token", "")])[0]
+            if upload_token:
+                payload = domain_call(lambda: distribution.decode_upload_token(upload_token))
+                domain_call(lambda: distribution.validate_upload_token(upload_token, "release", actor, payload["resource"], payload["version"]))
+                if payload["resource"] != version:
+                    raise ApiError(HTTPStatus.FORBIDDEN, "invalid_upload_token", "Upload token scope does not match")
+            try:
+                content = base64.b64decode(body.get("content_base64", ""), validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "invalid_content", "content_base64 must be valid base64") from exc
+            return HTTPStatus.CREATED, {"data": domain_call(lambda: distribution.upload_release_artifact(actor, version, content))}
+        raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "Route not found")
+
+    def release_detail(request: Request) -> tuple[int, dict[str, object]]:
+        segments = path_parts(request)
+        version = segments[2]
+        if len(segments) > 3 and segments[3] == "download":
+            content, sha256 = domain_call(lambda: distribution.download_release(version))
+            distribution.record_download("ide_release", version, request_id=request.request_id)
+            return HTTPStatus.OK, {"data": {"version": version, "content_base64": base64.b64encode(content).decode("ascii"), "sha256": sha256}}
+        return HTTPStatus.OK, {"data": domain_call(lambda: domain.get_ide_release(version))}
+
+    def latest_release(request: Request) -> tuple[int, dict[str, object]]:
+        query = parse_qs(urlsplit(request.handler.path).query)
+        return HTTPStatus.OK, {"data": domain_call(lambda: domain.latest_release(query.get("channel", ["stable"])[0], query.get("platform", [None])[0]))}
+
+    def update_check(request: Request) -> tuple[int, dict[str, object]]:
+        query = parse_qs(urlsplit(request.handler.path).query)
+        current = query.get("version", query.get("current_version", [""]))[0]
+        if not current:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "missing_version", "version is required")
+        return HTTPStatus.OK, {"data": domain_call(lambda: domain.update_check(current, query.get("channel", ["stable"])[0], query.get("platform", [None])[0]))}
+
+    def developer_upload_url(request: Request) -> tuple[int, dict[str, object]]:
+        segments = path_parts(request)
+        actor = current_developer(request)
+        domain_call(lambda: domain.get_plugin_version(segments[3], segments[5], actor))
+        plugin = domain_call(lambda: domain.get_plugin(segments[3], include_versions=False, actor_id=actor))
+        token = distribution.issue_upload_token("plugin", actor, plugin["slug"], segments[5])
+        return HTTPStatus.OK, {"data": {"upload_url": f"/v1/plugins/upload?upload_token={token}", "upload_token": token, "method": "POST", "expires_in": 300, "plugin_id": segments[3], "version": segments[5]}}
 
     def download_token(request: Request) -> tuple[int, dict[str, object]]:
         query = parse_qs(urlsplit(request.handler.path).query)
@@ -286,7 +399,26 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         ("GET", "/v1/developer/plugins/*/versions"): plugin_versions,
         ("GET", "/v1/developer/plugins/*/versions/*"): plugin_version_detail,
         ("DELETE", "/v1/developer/plugins/*/versions/*"): plugin_version_detail,
+        ("POST", "/v1/developer/plugins/*/versions/*/upload-url"): developer_upload_url,
         ("POST", "/v1/developer/plugins/*/versions/*/publish"): developer_publish,
+        ("GET", "/v1/admin/stats"): admin_stats,
+        ("GET", "/v1/admin/audit-logs"): admin_audit_logs,
+        ("GET", "/v1/admin/reports"): admin_reports,
+        ("GET", "/v1/admin/reports/*"): admin_reports,
+        ("PATCH", "/v1/admin/reports/*"): admin_reports,
+        ("POST", "/v1/admin/plugins/*/versions/*/approve"): admin_version_moderation,
+        ("POST", "/v1/admin/plugins/*/versions/*/reject"): admin_version_moderation,
+        ("POST", "/v1/admin/plugins/*/block"): admin_plugin_block,
+        ("POST", "/v1/admin/plugins/*/unblock"): admin_plugin_block,
+        ("POST", "/v1/admin/releases"): admin_releases,
+        ("POST", "/v1/admin/releases/*/publish"): admin_releases,
+        ("POST", "/v1/admin/releases/*/withdraw"): admin_releases,
+        ("POST", "/v1/admin/releases/*/artifacts"): admin_releases,
+        ("POST", "/v1/admin/releases/*/artifacts/upload-url"): admin_releases,
+        ("GET", "/v1/releases/latest"): latest_release,
+        ("GET", "/v1/releases/*"): release_detail,
+        ("GET", "/v1/update/check"): update_check,
+        ("GET", "/v1/health"): health,
         ("GET", "/v1/download-tokens"): download_token,
         ("GET", "/v1/download"): download,
     }
