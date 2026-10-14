@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "tools": [
+    {
+      "kind": "tool",
+      "name": "Behavior",
+      "path": "solis/prompts/chat.md",
+      "sha256": "90db90159cf242c3e7d8eef7b48f2fad835190e1d13aa92f9469fcab7f326e13",
+      "description": ""
+    },
+    {
+      "kind": "tool",
+      "name": "Completion",
+      "path": "solis/prompts/work.md",
+      "sha256": "93fef6e889856029ff39fbdb388bbebefe80677f628a9df16605900222cbf2f2",
+      "description": ""
+    },
+    {
+      "kind": "tool",
+      "name": "Delegation",
+      "path": "solis/prompts/cli.md",
+      "sha256": "0d9447cef8a26455662391c8ec973f44ce651b23a598770e32d3cd1fb66ea892",
+      "description": ""
+    },
+    {
+      "kind": "tool",
+      "name": "Delivery",
+      "path": "solis/prompts/design.md",
+      "sha256": "30841b869b5ce3da84dc9634b70fe4e12629a6028f674ad6afbba5639138da50",
+      "description": ""
+    },
+    {
+      "kind": "tool",
+      "name": "Handoff",
+      "path": "solis/prompts/chat.md",
+      "sha256": "90db90159cf242c3e7d8eef7b48f2fad835190e1d13aa92f9469fcab7f326e13",
+      "description": ""
+    },
+    {
+      "kind": "tool",
+      "name": "Safety",
+      "path": "solis/prompts/chat.md",
+      "sha256": "90db90159cf242c3e7d8eef7b48f2fad835190e1d13aa92f9469fcab7f326e13",
+      "description": ""
+    },
+    {
+      "kind": "tool",
+      "name": "Workflow",
+      "path": "solis/prompts/design.md",
+      "sha256": "30841b869b5ce3da84dc9634b70fe4e12629a6028f674ad6afbba5639138da50",
+      "description": ""
+    }
+  ]
+}
