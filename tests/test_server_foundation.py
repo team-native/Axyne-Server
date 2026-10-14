@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from server.app import create_app
+from server.config import Settings
+from server.db import connect
+
+
+class ServerFoundationTests(unittest.TestCase):
+    def test_schema_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "axyne.db"
+            settings = Settings(database_path=database_path)
+            create_app(settings)
+            create_app(settings)
+            with connect(database_path) as connection:
+                tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertIn("schema_migrations", tables)
+            self.assertIn("plugin_versions", tables)
+
+    def test_health_and_ready_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(database_path=Path(directory) / "axyne.db")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), create_app(settings))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                connection = HTTPConnection(*server.server_address)
+                connection.request("GET", "/healthz")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.read())["status"], "ok")
+                connection.request("GET", "/readyz")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.loads(response.read())["status"], "ready")
+                self.assertTrue(response.getheader("X-Request-ID"))
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+                server.server_close()
+
+    def test_unknown_route_uses_structured_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(database_path=Path(directory) / "axyne.db")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), create_app(settings))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                connection = HTTPConnection(*server.server_address)
+                connection.request("GET", "/missing")
+                response = connection.getresponse()
+                self.assertEqual(response.status, 404)
+                self.assertEqual(json.loads(response.read())["error"]["code"], "not_found")
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+                server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
