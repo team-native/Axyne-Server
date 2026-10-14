@@ -22,7 +22,7 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         request_id_header = settings.request_id_header
 
     domain = BackendService(settings.database_path, oauth_settings=settings)
-    distribution = DistributionService(settings.database_path, LocalArtifactStorage(settings.database_path.parent / "artifacts"))
+    distribution = DistributionService(settings.database_path, LocalArtifactStorage(settings.database_path.parent / "artifacts"), secret=settings.artifact_secret.encode("utf-8"))
 
     def domain_call(call):
         try:

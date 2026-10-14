@@ -325,7 +325,7 @@ class BackendService:
 
     def oauth_start(self, provider: str) -> Dict[str, str]:
         provider_config = self._oauth_config(provider)
-        if not provider_config["client_id"]:
+        if not provider_config["client_id"] or not provider_config["client_secret"]:
             raise DomainError("oauth_not_configured", "OAuth provider is not configured", 503)
         state = secrets.token_urlsafe(32)
         expires = _now() + timedelta(minutes=10)
@@ -345,7 +345,7 @@ class BackendService:
 
     def _oauth_redirect_uri(self, provider: str) -> str:
         base = getattr(self.oauth_settings, "public_base_url", os.getenv("AXYNE_PUBLIC_BASE_URL", "http://127.0.0.1:8080")).rstrip("/")
-        return f"{base}/v1/auth/oauth/{provider}/callback"
+        return f"{base}/api/v1/auth/oauth/{provider}/callback"
 
     def _oauth_identity(self, provider: str, code: str, state: str) -> Dict[str, str]:
         config = self._oauth_config(provider)
