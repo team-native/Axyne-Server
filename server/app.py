@@ -77,7 +77,7 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         return HTTPStatus.OK, {"data": domain_call(lambda: domain.get_developer(current_developer(request)))}
 
     def oauth_start(request: Request) -> tuple[int, dict[str, object]]:
-        provider = request.handler.path.rsplit("/", 1)[-1]
+        provider = urlsplit(request.handler.path).path.rsplit("/", 1)[-1]
         return HTTPStatus.OK, {"data": domain_call(lambda: domain.oauth_start(provider))}
 
     def oauth_callback(request: Request) -> tuple[int, dict[str, object]]:
@@ -133,12 +133,20 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
     def upload(request: Request) -> tuple[int, dict[str, object]]:
         actor = current_developer(request)
         body = request.json()
+        query = parse_qs(urlsplit(request.handler.path).query)
+        upload_token = query.get("upload_token", [body.get("upload_token", "")])[0]
+        plugin_slug = body.get("plugin_slug", "")
+        version = body.get("version", "")
+        if upload_token:
+            payload = domain_call(lambda: distribution.decode_upload_token(upload_token))
+            domain_call(lambda: distribution.validate_upload_token(upload_token, "plugin", actor, payload["resource"], payload["version"]))
+            plugin_slug, version = payload["resource"], payload["version"]
         encoded = body.get("content_base64", "")
         try:
             content = base64.b64decode(encoded, validate=True)
         except (ValueError, binascii.Error) as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, "invalid_content", "content_base64 must be valid base64") from exc
-        result = domain_call(lambda: distribution.upload_plugin_package(actor, body.get("plugin_slug", ""), body.get("version", ""), content))
+        result = domain_call(lambda: distribution.upload_plugin_package(actor, plugin_slug, version, content))
         return HTTPStatus.CREATED, {"data": result}
 
     def publish(request: Request) -> tuple[int, dict[str, object]]:
@@ -197,8 +205,8 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
 
     def developer_publish(request: Request) -> tuple[int, dict[str, object]]:
         segments = path_parts(request)
-        domain_call(lambda: domain.publish_plugin_version_ref(current_developer(request), segments[3], segments[5]))
-        return HTTPStatus.OK, {"data": {"status": "published", "plugin_id": segments[3], "version": segments[5]}}
+        domain_call(lambda: domain.request_plugin_version_publish(current_developer(request), segments[3], segments[5]))
+        return HTTPStatus.OK, {"data": {"status": "pending", "plugin_id": segments[3], "version": segments[5]}}
 
     def report_plugin(request: Request) -> tuple[int, dict[str, object]]:
         segments = path_parts(request)
@@ -287,9 +295,17 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
             return HTTPStatus.OK, {"data": {"version": version, "status": "disabled"}}
         if action == "artifacts" and len(segments) > 5 and segments[5] == "upload-url":
             domain_call(lambda: domain.get_ide_release(version, include_unpublished=True, actor_id=actor))
-            return HTTPStatus.OK, {"data": {"upload_url": f"/v1/admin/releases/{version}/artifacts", "method": "POST", "expires_in": 300}}
+            token = distribution.issue_upload_token("release", actor, version, version)
+            return HTTPStatus.OK, {"data": {"upload_url": f"/v1/admin/releases/{version}/artifacts?upload_token={token}", "upload_token": token, "method": "POST", "expires_in": 300}}
         if action == "artifacts" and request.handler.command == "POST":
             body = request.json()
+            query = parse_qs(urlsplit(request.handler.path).query)
+            upload_token = query.get("upload_token", [body.get("upload_token", "")])[0]
+            if upload_token:
+                payload = domain_call(lambda: distribution.decode_upload_token(upload_token))
+                domain_call(lambda: distribution.validate_upload_token(upload_token, "release", actor, payload["resource"], payload["version"]))
+                if payload["resource"] != version:
+                    raise ApiError(HTTPStatus.FORBIDDEN, "invalid_upload_token", "Upload token scope does not match")
             try:
                 content = base64.b64decode(body.get("content_base64", ""), validate=True)
             except (ValueError, binascii.Error) as exc:
@@ -321,7 +337,9 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         segments = path_parts(request)
         actor = current_developer(request)
         domain_call(lambda: domain.get_plugin_version(segments[3], segments[5], actor))
-        return HTTPStatus.OK, {"data": {"upload_url": "/v1/plugins/upload", "method": "POST", "expires_in": 300, "plugin_id": segments[3], "version": segments[5]}}
+        plugin = domain_call(lambda: domain.get_plugin(segments[3], include_versions=False, actor_id=actor))
+        token = distribution.issue_upload_token("plugin", actor, plugin["slug"], segments[5])
+        return HTTPStatus.OK, {"data": {"upload_url": f"/v1/plugins/upload?upload_token={token}", "upload_token": token, "method": "POST", "expires_in": 300, "plugin_id": segments[3], "version": segments[5]}}
 
     def download_token(request: Request) -> tuple[int, dict[str, object]]:
         query = parse_qs(urlsplit(request.handler.path).query)

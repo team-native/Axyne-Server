@@ -205,10 +205,16 @@ class BackendService:
         self.require_role(actor_id, "admin")
         if status not in {"open", "reviewing", "resolved", "rejected"}:
             raise DomainError("invalid_report_status", "Report status is invalid", 400)
+        if status in {"resolved", "rejected"} and not resolution.strip():
+            raise DomainError("missing_resolution", "A resolution is required", 400)
         with database(self.database_path) as connection:
-            changed = connection.execute("UPDATE reports SET status = ?, resolution = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (status, resolution, report_id)).rowcount
-            if not changed:
+            current = connection.execute("SELECT status FROM reports WHERE id = ?", (report_id,)).fetchone()
+            if not current:
                 raise DomainError("report_not_found", "Report was not found", 404)
+            allowed = {"open": {"open", "reviewing"}, "reviewing": {"reviewing", "resolved", "rejected"}, "resolved": {"resolved"}, "rejected": {"rejected"}}
+            if status not in allowed[current["status"]]:
+                raise DomainError("invalid_report_transition", "Report status transition is not allowed", 409)
+            connection.execute("UPDATE reports SET status = ?, resolution = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (status, resolution, report_id))
             self._audit(connection, actor_id, "report_status", "report", report_id, {"status": status})
             row = connection.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
         return dict(row)
@@ -217,20 +223,26 @@ class BackendService:
         self.require_role(actor_id, "admin")
         with database(self.database_path) as connection:
             plugin = self._plugin_row(connection, plugin_ref)
-            row = connection.execute("SELECT id FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
+            row = connection.execute("SELECT id, status, storage_key FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
             if not row:
                 raise DomainError("version_not_found", "Plugin version was not found", 404)
+            if row["status"] != "pending" or not row["storage_key"]:
+                raise DomainError("invalid_version_transition", "Only pending versions with an artifact can be approved", 409)
             connection.execute("UPDATE plugin_versions SET status = 'published' WHERE id = ?", (row["id"],))
             connection.execute("UPDATE plugins SET status = 'published', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (plugin["id"],))
             self._audit(connection, actor_id, "approve", "plugin_version", row["id"], {})
 
     def reject_version(self, actor_id: str, plugin_ref: str, version: str, reason: str = "") -> None:
         self.require_role(actor_id, "admin")
+        if not reason.strip():
+            raise DomainError("missing_rejection_reason", "A rejection reason is required", 400)
         with database(self.database_path) as connection:
             plugin = self._plugin_row(connection, plugin_ref)
-            row = connection.execute("SELECT id FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
+            row = connection.execute("SELECT id, status FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
             if not row:
                 raise DomainError("version_not_found", "Plugin version was not found", 404)
+            if row["status"] != "pending":
+                raise DomainError("invalid_version_transition", "Only pending versions can be rejected", 409)
             connection.execute("UPDATE plugin_versions SET status = 'blocked' WHERE id = ?", (row["id"],))
             self._audit(connection, actor_id, "reject", "plugin_version", row["id"], {"reason": reason})
 
@@ -241,7 +253,7 @@ class BackendService:
             status = "blocked" if blocked else ("published" if connection.execute("SELECT 1 FROM plugin_versions WHERE plugin_id = ? AND status = 'published' LIMIT 1", (plugin["id"],)).fetchone() else "draft")
             connection.execute("UPDATE plugins SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (status, plugin["id"]))
             if blocked:
-                connection.execute("UPDATE plugin_versions SET status = 'blocked' WHERE plugin_id = ? AND status <> 'published'", (plugin["id"],))
+                connection.execute("UPDATE plugin_versions SET status = 'blocked' WHERE plugin_id = ?", (plugin["id"],))
             self._audit(connection, actor_id, "block" if blocked else "unblock", "plugin", plugin["id"], {"reason": reason})
 
     def create_ide_release(self, actor_id: str, version: str, platform: str, architecture: str, channel: str = "stable", changelog: str = "") -> Dict[str, Any]:
@@ -267,9 +279,12 @@ class BackendService:
     def publish_ide_release_admin(self, actor_id: str, version: str) -> Dict[str, Any]:
         self.require_role(actor_id, "admin")
         with database(self.database_path) as connection:
-            changed = connection.execute("UPDATE ide_releases SET status = 'published' WHERE version = ?", (version,)).rowcount
-            if not changed:
+            row = connection.execute("SELECT id, status, storage_key FROM ide_releases WHERE version = ?", (version,)).fetchone()
+            if not row:
                 raise DomainError("release_not_found", "Release was not found", 404)
+            if row["status"] != "draft" or not row["storage_key"]:
+                raise DomainError("invalid_release_transition", "Only draft releases with an artifact can be published", 409)
+            connection.execute("UPDATE ide_releases SET status = 'published' WHERE version = ?", (version,))
             self._audit(connection, actor_id, "publish", "ide_release", version, {})
         return self.get_ide_release(version, include_unpublished=True)
 
@@ -288,10 +303,17 @@ class BackendService:
             if platform:
                 clauses.append("platform = ?")
                 values.append(platform)
-            row = connection.execute(f"SELECT * FROM ide_releases WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT 1", values).fetchone()
-        if not row:
+            rows = connection.execute(f"SELECT * FROM ide_releases WHERE {' AND '.join(clauses)}", values).fetchall()
+        if not rows:
             raise DomainError("release_not_found", "No matching release was found", 404)
-        return dict(row)
+        return dict(max(rows, key=lambda row: self._version_key(row["version"])))
+
+    @staticmethod
+    def _version_key(value: str) -> tuple[int, int, int, str]:
+        parts = value.split("-", 1)
+        numbers = [int(piece) if piece.isdigit() else 0 for piece in parts[0].split(".")[:3]]
+        numbers += [0] * (3 - len(numbers))
+        return numbers[0], numbers[1], numbers[2], parts[1] if len(parts) > 1 else ""
 
     def update_check(self, current_version: str, channel: str = "stable", platform: Optional[str] = None) -> Dict[str, Any]:
         latest = self.latest_release(channel, platform)
@@ -454,6 +476,18 @@ class BackendService:
             if not row:
                 raise DomainError("version_not_found", "Plugin version was not found", 404)
         self.publish_plugin_version(actor_id, row["id"])
+
+    def request_plugin_version_publish(self, actor_id: str, plugin_ref: str, version: str) -> None:
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            self._require_owner(connection, plugin["id"], actor_id)
+            row = connection.execute("SELECT id, status, storage_key FROM plugin_versions WHERE plugin_id = ? AND version = ?", (plugin["id"], version)).fetchone()
+            if not row:
+                raise DomainError("version_not_found", "Plugin version was not found", 404)
+            if row["status"] not in {"draft", "pending"} or not row["storage_key"]:
+                raise DomainError("invalid_version_transition", "Only an uploaded draft version can be submitted", 409)
+            connection.execute("UPDATE plugin_versions SET status = 'pending' WHERE id = ?", (row["id"],))
+            connection.execute("UPDATE plugins SET status = 'pending', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (plugin["id"],))
 
     def publish_ide_release(
         self,

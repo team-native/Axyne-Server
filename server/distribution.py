@@ -80,14 +80,41 @@ class DistributionService:
             )
         return {"version_id": row["id"], "storage_key": stored.key, "sha256": stored.sha256, "size_bytes": stored.size_bytes, "status": "pending"}
 
+    def issue_upload_token(self, kind: str, actor_id: str, resource: str, version: str, ttl_seconds: int = 300) -> str:
+        payload = {"kind": kind, "actor_id": actor_id, "resource": resource, "version": version, "exp": int(time.time()) + ttl_seconds, "nonce": secrets.token_urlsafe(12)}
+        encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+        signature = hmac.new(self.secret, encoded.encode(), hashlib.sha256).hexdigest()
+        return f"{encoded}.{signature}"
+
+    def validate_upload_token(self, token: str, kind: str, actor_id: str, resource: str, version: str) -> None:
+        payload = self.decode_upload_token(token)
+        if payload.get("kind") != kind or payload.get("actor_id") != actor_id or payload.get("resource") != resource or payload.get("version") != version:
+            raise DomainError("invalid_upload_token", "Upload token scope does not match", 403)
+
+    def decode_upload_token(self, token: str) -> Dict[str, Any]:
+        try:
+            encoded, signature = token.split(".", 1)
+            expected = hmac.new(self.secret, encoded.encode(), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(signature, expected):
+                raise DomainError("invalid_upload_token", "Upload token is invalid", 401)
+            padded = encoded + "=" * (-len(encoded) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(padded).decode())
+        except (ValueError, KeyError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise DomainError("invalid_upload_token", "Upload token is invalid", 401) from exc
+        if int(payload.get("exp", 0)) < int(time.time()):
+            raise DomainError("expired_upload_token", "Upload token has expired", 401)
+        return payload
+
     def upload_release_artifact(self, actor_id: str, version: str, content: bytes) -> Dict[str, Any]:
         self.domain.require_role(actor_id, "admin")
         if len(content) > self.validator.max_bytes:
             raise DomainError("artifact_too_large", "Release artifact exceeds the size limit", 413)
         with database(self.database_path) as connection:
-            row = connection.execute("SELECT id FROM ide_releases WHERE version = ?", (version,)).fetchone()
+            row = connection.execute("SELECT id, status FROM ide_releases WHERE version = ?", (version,)).fetchone()
             if not row:
                 raise DomainError("release_not_found", "Release was not found", 404)
+            if row["status"] != "draft":
+                raise DomainError("release_immutable", "Only draft releases accept artifacts", 409)
         stored = self.storage.put(f"releases/{version}.artifact", content)
         with database(self.database_path) as connection:
             connection.execute("UPDATE ide_releases SET storage_key = ?, sha256 = ?, size_bytes = ? WHERE version = ?", (stored.key, stored.sha256, stored.size_bytes, version))
@@ -103,9 +130,9 @@ class DistributionService:
     def issue_download_token(self, version_id: str, ttl_seconds: int = 300) -> str:
         with database(self.database_path) as connection:
             row = connection.execute(
-                "SELECT storage_key, sha256, status FROM plugin_versions WHERE id = ?", (version_id,)
+                "SELECT v.storage_key, v.sha256, v.status, p.status AS plugin_status FROM plugin_versions v JOIN plugins p ON p.id = v.plugin_id WHERE v.id = ?", (version_id,)
             ).fetchone()
-        if not row or row["status"] != "published" or not row["storage_key"]:
+        if not row or row["status"] != "published" or row["plugin_status"] != "published" or not row["storage_key"]:
             raise DomainError("artifact_unavailable", "Published artifact is not available", 404)
         payload = {"version_id": version_id, "key": row["storage_key"], "sha256": row["sha256"], "exp": int(time.time()) + ttl_seconds}
         encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
@@ -128,8 +155,8 @@ class DistributionService:
 
     def download_version(self, version_id: str) -> Tuple[bytes, str]:
         with database(self.database_path) as connection:
-            row = connection.execute("SELECT storage_key, sha256, status FROM plugin_versions WHERE id = ?", (version_id,)).fetchone()
-        if not row or row["status"] != "published" or not row["storage_key"]:
+            row = connection.execute("SELECT v.storage_key, v.sha256, v.status, p.status AS plugin_status FROM plugin_versions v JOIN plugins p ON p.id = v.plugin_id WHERE v.id = ?", (version_id,)).fetchone()
+        if not row or row["status"] != "published" or row["plugin_status"] != "published" or not row["storage_key"]:
             raise DomainError("artifact_unavailable", "Published artifact is not available", 404)
         return self.storage.get(row["storage_key"]), row["sha256"]
 
