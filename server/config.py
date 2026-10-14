@@ -26,11 +26,21 @@ def load_dotenv(path: Path | None = None) -> None:
         name = name.strip()
         if not name or not name.replace("_", "a").isalnum() or name[0].isdigit():
             continue
-        try:
-            parsed = shlex.split(raw_value, comments=True, posix=True)
-            value = parsed[0] if parsed else ""
-        except ValueError:
-            continue
+        value_text = raw_value.strip()
+        if not value_text:
+            value = ""
+        elif value_text[0] in {'"', "'"}:
+            try:
+                parsed = shlex.split(value_text, comments=True, posix=True)
+            except ValueError:
+                continue
+            if len(parsed) != 1:
+                continue
+            value = parsed[0]
+        else:
+            # Keep unquoted spaces and '#' characters; only a '#' preceded by
+            # whitespace starts an inline comment.
+            value = value_text.split(" #", 1)[0].rstrip()
         os.environ.setdefault(name, value)
 
 
