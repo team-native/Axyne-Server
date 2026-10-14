@@ -80,6 +80,26 @@ class DistributionService:
             )
         return {"version_id": row["id"], "storage_key": stored.key, "sha256": stored.sha256, "size_bytes": stored.size_bytes, "status": "pending"}
 
+    def upload_release_artifact(self, actor_id: str, version: str, content: bytes) -> Dict[str, Any]:
+        self.domain.require_role(actor_id, "admin")
+        if len(content) > self.validator.max_bytes:
+            raise DomainError("artifact_too_large", "Release artifact exceeds the size limit", 413)
+        with database(self.database_path) as connection:
+            row = connection.execute("SELECT id FROM ide_releases WHERE version = ?", (version,)).fetchone()
+            if not row:
+                raise DomainError("release_not_found", "Release was not found", 404)
+        stored = self.storage.put(f"releases/{version}.artifact", content)
+        with database(self.database_path) as connection:
+            connection.execute("UPDATE ide_releases SET storage_key = ?, sha256 = ?, size_bytes = ? WHERE version = ?", (stored.key, stored.sha256, stored.size_bytes, version))
+        return {"version": version, "storage_key": stored.key, "sha256": stored.sha256, "size_bytes": stored.size_bytes}
+
+    def download_release(self, version: str) -> Tuple[bytes, str]:
+        with database(self.database_path) as connection:
+            row = connection.execute("SELECT storage_key, sha256, status FROM ide_releases WHERE version = ?", (version,)).fetchone()
+        if not row or row["status"] != "published" or not row["storage_key"]:
+            raise DomainError("artifact_unavailable", "Published release artifact is not available", 404)
+        return self.storage.get(row["storage_key"]), row["sha256"]
+
     def issue_download_token(self, version_id: str, ttl_seconds: int = 300) -> str:
         with database(self.database_path) as connection:
             row = connection.execute(
