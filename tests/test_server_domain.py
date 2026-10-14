@@ -44,6 +44,8 @@ class ServerDomainTests(unittest.TestCase):
 
     def test_plugin_version_and_compatibility(self) -> None:
         plugin = self.service.create_plugin(self.developer["id"], "hello", "Hello")
+        updated = self.service.update_plugin(self.developer["id"], "hello", {"description": "Draft description"})
+        self.assertEqual(updated["description"], "Draft description")
         version = self.service.add_plugin_version(
             self.developer["id"], "hello", "1.2.0", min_ide_version="1.0.0", max_ide_version="2.0.0", platforms=["macos-arm64"]
         )

@@ -588,7 +588,7 @@ class BackendService:
             self._require_owner(connection, plugin["id"], actor_id)
             assignments = ", ".join(f"{key} = ?" for key in allowed)
             connection.execute(f"UPDATE plugins SET {assignments}, updated_at = CURRENT_TIMESTAMP WHERE id = ?", list(allowed.values()) + [plugin["id"]])
-        return self.get_plugin(plugin["id"], include_versions=False)
+        return self.get_plugin(plugin["id"], include_versions=False, actor_id=actor_id)
 
     def list_developer_plugins(self, actor_id: str, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
         page = max(page, 1)
