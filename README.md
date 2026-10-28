@@ -97,6 +97,34 @@ client ID 또는 client secret 중 하나라도 설정되지 않은 provider는
 - 플러그인·릴리즈 파일: 데이터베이스 파일의 부모 디렉터리 아래 `artifacts/`
 - 첫 실행 시 필요한 디렉터리와 SQLite 스키마가 자동으로 생성됩니다.
 
+## 플러그인 패키지와 게시
+
+IDE와 서버는 같은 플러그인 패키지 형식을 사용합니다. 패키지는 루트에
+`manifest.json`이 있는 zip 파일이며, 모든 항목은 zip 루트 안에 있어야 합니다
+(`..`나 절대 경로는 거부).
+
+| manifest 필드 | 필수 | 설명 |
+| --- | --- | --- |
+| `id` | ✓ | 소문자 slug(`a-z`, `0-9`, `.`, `-`). 마켓플레이스 식별자 |
+| `name` | ✓ | 표시 이름 |
+| `version` | ✓ | `MAJOR.MINOR.PATCH` |
+| `description`, `category`, `license`, `author` | | 마켓플레이스 표시 정보 |
+| `platforms` | | `windows`, `macos` 중 지원 플랫폼. 비우면 전체 |
+| `minIdeVersion`, `maxIdeVersion` | | 호환 IDE 버전 범위 |
+| `changelog` | | 버전 변경 사항 |
+
+IDE가 실행하는 `commands`, `activation`, `requires` 같은 필드는 Axyne 저장소의
+플러그인 문서를 따르며, 서버는 저장만 하고 해석하지 않습니다.
+
+로컬 패키지는 운영 도구로 한 번에 게시할 수 있습니다. 계정이 없으면 만들고,
+플러그인 등록, 버전 생성, 업로드, 게시를 순서대로 처리합니다. 이 도구는 운영자
+작업이므로 심사 대기열을 거치지 않습니다.
+
+```bash
+python3 -m server.publish_plugin ../Axyne-plugins/dist/slint-preview-1.0.0.zip \
+  --email ops@axyne.dev --password '충분히-긴-비밀번호' --display-name Native
+```
+
 ## 테스트
 
 ```bash
