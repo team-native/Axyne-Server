@@ -157,7 +157,15 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
 
     def plugin_list(request: Request) -> tuple[int, dict[str, object]]:
         query = parse_qs(urlsplit(request.handler.path).query)
-        return HTTPStatus.OK, {"data": domain.list_plugins(query.get("q", [""])[0], query.get("category", [""])[0], query_int(request, "page", 1), query_int(request, "page_size", 20))}
+        page_size = query_int(request, "limit", query_int(request, "page_size", 20))
+        platform = query.get("os", query.get("platform", [""]))[0]
+        ide_version = query.get("ideVersion", query.get("ide_version", [""]))[0]
+        return HTTPStatus.OK, {"data": domain.list_plugins(query.get("q", [""])[0], query.get("category", [""])[0], query_int(request, "page", 1), page_size, platform or None, ide_version or None)}
+
+    def public_plugin_versions(request: Request) -> tuple[int, dict[str, object]]:
+        segments = path_parts(request)
+        page_size = query_int(request, "limit", query_int(request, "page_size", 20))
+        return HTTPStatus.OK, {"data": domain_call(lambda: domain.list_public_plugin_versions(segments[2], query_int(request, "page", 1), page_size))}
 
     def plugin_categories(request: Request) -> tuple[int, dict[str, object]]:
         return HTTPStatus.OK, {"data": domain.plugin_categories()}
@@ -224,10 +232,11 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         segments = path_parts(request)
         query = parse_qs(urlsplit(request.handler.path).query)
         version = query.get("version", [""])[0]
-        if not version:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "missing_version", "version is required")
+        ide_version = query.get("ideVersion", query.get("ide_version", [""]))[0]
+        platform = query.get("os", query.get("platform", [""]))[0]
         plugin = domain_call(lambda: domain.get_plugin(segments[2], include_versions=False))
-        version_row = domain_call(lambda: domain.get_plugin_version(plugin["id"], version))
+        version_row = domain_call(lambda: domain.resolve_download_version(plugin["id"], version, ide_version, platform))
+        version = version_row["version"]
         content, sha256 = domain_call(lambda: distribution.download_version(version_row["id"]))
         distribution.record_download("plugin_version", version_row["id"], request_id=request.request_id)
         return HTTPStatus.OK, {"data": {"plugin_id": plugin["id"], "version": version, "content_base64": base64.b64encode(content).decode("ascii"), "sha256": sha256}}
@@ -391,6 +400,7 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         ("GET", "/v1/plugins/*"): plugin_detail,
         ("GET", "/v1/plugins/*/download"): plugin_download,
         ("GET", "/v1/plugins/*/compatibility"): plugin_compatibility,
+        ("GET", "/v1/plugins/*/versions"): public_plugin_versions,
         ("GET", "/v1/plugins/*/versions/*"): plugin_version_detail,
         ("POST", "/v1/plugins/*/reports"): report_plugin,
         ("GET", "/v1/developer/plugins"): developer_plugins,

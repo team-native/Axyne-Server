@@ -547,7 +547,7 @@ class BackendService:
         matches = [item for item in self.compatible_plugins(ide_version, platform, channel) if item["slug"] == plugin["slug"]]
         return {"plugin_id": plugin["id"], "slug": plugin["slug"], "compatible": bool(matches), "versions": matches}
 
-    def list_plugins(self, query: str = "", category: str = "", page: int = 1, page_size: int = 20) -> Dict[str, Any]:
+    def list_plugins(self, query: str = "", category: str = "", page: int = 1, page_size: int = 20, platform: Optional[str] = None, ide_version: Optional[str] = None) -> Dict[str, Any]:
         page = max(page, 1)
         page_size = min(max(page_size, 1), 100)
         pattern = f"%{query}%"
@@ -558,12 +558,85 @@ class BackendService:
             values.append(category)
         where = " AND ".join(clauses)
         with database(self.database_path) as connection:
-            total = connection.execute(f"SELECT COUNT(*) FROM plugins p WHERE {where}", values).fetchone()[0]
             rows = connection.execute(
-                f"SELECT p.id, p.slug, p.name, p.description, p.category, p.license, p.updated_at FROM plugins p WHERE {where} ORDER BY p.name LIMIT ? OFFSET ?",
-                values + [page_size, (page - 1) * page_size],
+                f"""SELECT p.id, p.slug, p.name, p.description, p.category, p.license, p.updated_at, d.display_name AS developer
+                    FROM plugins p JOIN developers d ON d.id = p.owner_id WHERE {where} ORDER BY p.name""",
+                values,
             ).fetchall()
-        return {"items": [dict(row) for row in rows], "page": page, "page_size": page_size, "total": total}
+            items: List[Dict[str, Any]] = []
+            for row in rows:
+                latest = self._latest_published_version(connection, row["id"], platform, ide_version)
+                if latest is None:
+                    continue
+                item = dict(row)
+                item["latest_version"] = latest
+                item["download_count"] = self._download_count(connection, row["id"])
+                items.append(item)
+        total = len(items)
+        start = (page - 1) * page_size
+        return {"items": items[start:start + page_size], "page": page, "page_size": page_size, "total": total}
+
+    def _latest_published_version(self, connection: Any, plugin_id: str, platform: Optional[str] = None, ide_version: Optional[str] = None, channel: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Newest published version, optionally restricted to an IDE version, platform and channel."""
+        rows = connection.execute(
+            "SELECT id, version, channel, min_ide_version, max_ide_version, platforms_json, changelog, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ? AND status = 'published'",
+            (plugin_id,),
+        ).fetchall()
+        candidates = []
+        for row in rows:
+            if channel and row["channel"] != channel:
+                continue
+            platforms = json.loads(row["platforms_json"] or "[]")
+            if platform and platforms and platform not in platforms:
+                continue
+            if ide_version and row["min_ide_version"] and self._compare_versions(ide_version, row["min_ide_version"]) < 0:
+                continue
+            if ide_version and row["max_ide_version"] and self._compare_versions(ide_version, row["max_ide_version"]) > 0:
+                continue
+            candidates.append(row)
+        if not candidates:
+            return None
+        best = candidates[0]
+        for row in candidates[1:]:
+            if self._compare_versions(row["version"], best["version"]) > 0:
+                best = row
+        return self._version_dict(best)
+
+    @staticmethod
+    def _download_count(connection: Any, plugin_id: str) -> int:
+        return connection.execute(
+            "SELECT COUNT(*) FROM download_events e JOIN plugin_versions v ON e.resource_type = 'plugin_version' AND e.resource_id = v.id WHERE v.plugin_id = ?",
+            (plugin_id,),
+        ).fetchone()[0]
+
+    def list_public_plugin_versions(self, plugin_ref: str, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
+        page = max(page, 1)
+        page_size = min(max(page_size, 1), 100)
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            if plugin["status"] != "published":
+                raise DomainError("plugin_not_found", "Plugin was not found", 404)
+            rows = connection.execute(
+                "SELECT id, version, channel, status, min_ide_version, max_ide_version, platforms_json, changelog, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ? AND status = 'published'",
+                (plugin["id"],),
+            ).fetchall()
+        ordered = sorted(rows, key=lambda row: [int(piece) if piece.isdigit() else 0 for piece in row["version"].split(".")[:3]], reverse=True)
+        total = len(ordered)
+        start = (page - 1) * page_size
+        return {"items": [self._version_dict(row) for row in ordered[start:start + page_size]], "page": page, "page_size": page_size, "total": total}
+
+    def resolve_download_version(self, plugin_ref: str, version: str = "", ide_version: str = "", platform: str = "") -> Dict[str, Any]:
+        """The requested published version, or the newest stable one compatible with the IDE and platform."""
+        if version:
+            return self.get_plugin_version(plugin_ref, version)
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            if plugin["status"] != "published":
+                raise DomainError("plugin_not_found", "Plugin was not found", 404)
+            latest = self._latest_published_version(connection, plugin["id"], platform or None, ide_version or None, "stable")
+        if latest is None:
+            raise DomainError("no_compatible_version", "No published version is compatible with this IDE and platform", 409)
+        return latest
 
     def get_plugin(self, plugin_ref: str, include_versions: bool = True, actor_id: Optional[str] = None) -> Dict[str, Any]:
         with database(self.database_path) as connection:
@@ -573,6 +646,10 @@ class BackendService:
             if actor_id != plugin["owner_id"] and plugin["status"] != "published":
                 raise DomainError("plugin_not_found", "Plugin was not found", 404)
             result = {key: plugin[key] for key in ("id", "slug", "name", "description", "category", "license")}
+            developer = connection.execute("SELECT display_name FROM developers WHERE id = ?", (plugin["owner_id"],)).fetchone()
+            result["developer"] = developer["display_name"] if developer else ""
+            result["latest_version"] = self._latest_published_version(connection, plugin["id"])
+            result["download_count"] = self._download_count(connection, plugin["id"])
             if include_versions:
                 version_clause = "" if actor_id == plugin["owner_id"] else " AND status = 'published'"
                 versions = connection.execute(f"SELECT id, version, channel, status, min_ide_version, max_ide_version, platforms_json, changelog, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ?{version_clause} ORDER BY created_at DESC", (plugin["id"],)).fetchall()
