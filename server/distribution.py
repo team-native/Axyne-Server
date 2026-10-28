@@ -7,11 +7,12 @@ import hashlib
 import hmac
 import io
 import json
+import re
 import secrets
 import time
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,14 +21,27 @@ from .domain import BackendService, DomainError
 from .storage import LocalArtifactStorage, StoredArtifact
 
 
+PLUGIN_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9.-]{1,63}$")
+VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+
+
 @dataclass(frozen=True)
 class PackageManifest:
     plugin_id: str
     version: str
     name: str
+    fields: Dict[str, Any] = field(default_factory=dict)
 
 
 class PackageValidator:
+    """Checks the plugin package contract shared with the IDE plugin loader.
+
+    A package is a zip archive with ``manifest.json`` at its root. ``id`` is a
+    lower-case slug, ``version`` is MAJOR.MINOR.PATCH (optionally with a
+    pre-release/build suffix), and every entry must stay inside the archive
+    root because the IDE extracts it into its plugins directory.
+    """
+
     def __init__(self, max_bytes: int = 50 * 1024 * 1024) -> None:
         self.max_bytes = max_bytes
 
@@ -36,7 +50,11 @@ class PackageValidator:
             raise DomainError("package_too_large", "Package exceeds the size limit", 413)
         try:
             with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                names = set(archive.namelist())
+                names = archive.namelist()
+                for name in names:
+                    parts = name.replace("\\", "/").split("/")
+                    if name.startswith(("/", "\\")) or ":" in parts[0] or ".." in parts:
+                        raise DomainError("unsafe_package_path", f"Package entry escapes the archive root: {name}")
                 if "manifest.json" not in names:
                     raise DomainError("manifest_missing", "Package must contain manifest.json")
                 manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
@@ -46,7 +64,14 @@ class PackageValidator:
             raise DomainError("invalid_manifest", "manifest.json must contain valid JSON") from exc
         if not isinstance(manifest, dict) or not all(isinstance(manifest.get(key), str) and manifest[key] for key in ("id", "version", "name")):
             raise DomainError("invalid_manifest", "manifest.json requires id, version, and name")
-        return PackageManifest(manifest["id"], manifest["version"], manifest["name"])
+        if not PLUGIN_ID_PATTERN.match(manifest["id"]):
+            raise DomainError("invalid_manifest", "manifest id must be a lower-case slug (a-z, 0-9, '.', '-')")
+        if not VERSION_PATTERN.match(manifest["version"]):
+            raise DomainError("invalid_manifest", "manifest version must be MAJOR.MINOR.PATCH")
+        platforms = manifest.get("platforms", [])
+        if not isinstance(platforms, list) or not all(item in ("windows", "macos") for item in platforms):
+            raise DomainError("invalid_manifest", "manifest platforms must list windows and/or macos")
+        return PackageManifest(manifest["id"], manifest["version"], manifest["name"], manifest)
 
 
 class DistributionService:
@@ -61,6 +86,8 @@ class DistributionService:
         manifest = self.validator.validate(content)
         if manifest.version != version:
             raise DomainError("version_mismatch", "Manifest version does not match upload version")
+        if manifest.plugin_id != plugin_slug:
+            raise DomainError("plugin_mismatch", "Manifest id does not match the plugin slug")
         with database(self.database_path) as connection:
             plugin = connection.execute("SELECT id FROM plugins WHERE slug = ?", (plugin_slug,)).fetchone()
             if not plugin:
