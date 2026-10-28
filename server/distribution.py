@@ -51,10 +51,15 @@ class PackageValidator:
         try:
             with zipfile.ZipFile(io.BytesIO(content)) as archive:
                 names = archive.namelist()
-                for name in names:
+                if len(set(names)) != len(names):
+                    raise DomainError("duplicate_package_entry", "Package contains duplicate entries")
+                for info in archive.infolist():
+                    name = info.filename
                     parts = name.replace("\\", "/").split("/")
-                    if name.startswith(("/", "\\")) or ":" in parts[0] or ".." in parts:
+                    if name.startswith(("/", "\\")) or any(":" in part for part in parts) or ".." in parts:
                         raise DomainError("unsafe_package_path", f"Package entry escapes the archive root: {name}")
+                    if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                        raise DomainError("unsafe_package_path", f"Package must not contain symbolic links: {name}")
                 if "manifest.json" not in names:
                     raise DomainError("manifest_missing", "Package must contain manifest.json")
                 manifest = json.loads(archive.read("manifest.json").decode("utf-8"))

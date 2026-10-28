@@ -620,7 +620,7 @@ class BackendService:
                 "SELECT id, version, channel, status, min_ide_version, max_ide_version, platforms_json, changelog, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ? AND status = 'published'",
                 (plugin["id"],),
             ).fetchall()
-        ordered = sorted(rows, key=lambda row: [int(piece) if piece.isdigit() else 0 for piece in row["version"].split(".")[:3]], reverse=True)
+        ordered = sorted(rows, key=lambda row: (_release_order(row["version"]), row["created_at"] or ""), reverse=True)
         total = len(ordered)
         start = (page - 1) * page_size
         return {"items": [self._version_dict(row) for row in ordered[start:start + page_size]], "page": page, "page_size": page_size, "total": total}
@@ -748,7 +748,14 @@ class BackendService:
 
     @staticmethod
     def _compare_versions(left: str, right: str) -> int:
-        def parts(value: str) -> List[int]:
-            return [int(piece) if piece.isdigit() else 0 for piece in value.split(".")[:3]] + [0, 0, 0]
+        left_key, right_key = _release_order(left), _release_order(right)
+        return (left_key > right_key) - (left_key < right_key)
 
-        return (parts(left) > parts(right)) - (parts(left) < parts(right))
+
+def _release_order(value: str) -> tuple:
+    """Semantic version order: numeric MAJOR.MINOR.PATCH, a pre-release sorts below its release."""
+    core = value.split("+", 1)[0]
+    base, _, pre = core.partition("-")
+    numbers = [int(piece) if piece.isdigit() else 0 for piece in base.split(".")[:3]]
+    numbers += [0] * (3 - len(numbers))
+    return (numbers[0], numbers[1], numbers[2], 0 if pre else 1, pre)
