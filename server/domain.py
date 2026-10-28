@@ -296,13 +296,16 @@ class BackendService:
                 raise DomainError("release_not_found", "Release was not found", 404)
             self._audit(connection, actor_id, "withdraw", "ide_release", version, {})
 
-    def latest_release(self, channel: str = "stable", platform: Optional[str] = None) -> Dict[str, Any]:
+    def latest_release(self, channel: str = "stable", platform: Optional[str] = None, architecture: Optional[str] = None) -> Dict[str, Any]:
         with database(self.database_path) as connection:
             clauses = ["status = 'published'", "channel = ?"]
             values: List[Any] = [channel]
             if platform:
                 clauses.append("platform = ?")
                 values.append(platform)
+            if architecture:
+                clauses.append("architecture = ?")
+                values.append(architecture)
             rows = connection.execute(f"SELECT * FROM ide_releases WHERE {' AND '.join(clauses)}", values).fetchall()
         if not rows:
             raise DomainError("release_not_found", "No matching release was found", 404)
@@ -315,8 +318,8 @@ class BackendService:
         numbers += [0] * (3 - len(numbers))
         return numbers[0], numbers[1], numbers[2], parts[1] if len(parts) > 1 else ""
 
-    def update_check(self, current_version: str, channel: str = "stable", platform: Optional[str] = None) -> Dict[str, Any]:
-        latest = self.latest_release(channel, platform)
+    def update_check(self, current_version: str, channel: str = "stable", platform: Optional[str] = None, architecture: Optional[str] = None) -> Dict[str, Any]:
+        latest = self.latest_release(channel, platform, architecture)
         return {"update_available": self._compare_versions(latest["version"], current_version) > 0, "current_version": current_version, "latest": latest}
 
     @staticmethod

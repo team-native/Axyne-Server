@@ -128,7 +128,16 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
 
     def releases(request: Request) -> tuple[int, dict[str, object]]:
         query = parse_qs(urlsplit(request.handler.path).query)
-        return HTTPStatus.OK, {"data": domain.list_ide_releases(query.get("channel", [None])[0], query.get("platform", [None])[0])}
+        page = query_int(request, "page", 1)
+        limit = query_int(request, "limit", 20)
+        if page < 1 or limit < 1:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "invalid_pagination", "page and limit must be positive")
+        result = domain.list_ide_releases(query.get("channel", [None])[0], query.get("platform", [None])[0])
+        start = (page - 1) * limit
+        # Publication timestamps are not stored; creation time is not publication time.
+        items = [{"version": row["version"], "channel": row["channel"], "publishedAt": None}
+                 for row in result[start:start + limit]]
+        return HTTPStatus.OK, {"data": result, "items": items, "page": page, "total": len(result)}
 
     def upload(request: Request) -> tuple[int, dict[str, object]]:
         actor = current_developer(request)
@@ -333,14 +342,22 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
 
     def latest_release(request: Request) -> tuple[int, dict[str, object]]:
         query = parse_qs(urlsplit(request.handler.path).query)
-        return HTTPStatus.OK, {"data": domain_call(lambda: domain.latest_release(query.get("channel", ["stable"])[0], query.get("platform", [None])[0]))}
+        platform = query.get("os", query.get("platform", [None]))[0]
+        result = domain_call(lambda: domain.latest_release(query.get("channel", ["stable"])[0], platform, query.get("arch", [None])[0]))
+        return HTTPStatus.OK, {"data": result, "version": result["version"], "channel": result["channel"],
+                               "publishedAt": None, "releaseNotes": result["changelog"], "minSupportedVersion": None}
 
     def update_check(request: Request) -> tuple[int, dict[str, object]]:
         query = parse_qs(urlsplit(request.handler.path).query)
         current = query.get("version", query.get("current_version", [""]))[0]
         if not current:
             raise ApiError(HTTPStatus.BAD_REQUEST, "missing_version", "version is required")
-        return HTTPStatus.OK, {"data": domain_call(lambda: domain.update_check(current, query.get("channel", ["stable"])[0], query.get("platform", [None])[0]))}
+        platform = query.get("os", query.get("platform", [None]))[0]
+        result = domain_call(lambda: domain.update_check(current, query.get("channel", ["stable"])[0], platform, query.get("arch", [None])[0]))
+        # No mandatory-update metadata is stored, so existing releases remain optional.
+        return HTTPStatus.OK, {"data": result, "updateAvailable": result["update_available"],
+                               "latestVersion": result["latest"]["version"], "required": False,
+                               "releaseNotes": result["latest"]["changelog"] or None}
 
     def developer_upload_url(request: Request) -> tuple[int, dict[str, object]]:
         segments = path_parts(request)
