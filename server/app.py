@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
+from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Optional, Type
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from .config import Settings
 from .db import initialize
@@ -74,7 +76,9 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         return HTTPStatus.OK, {"data": {"status": "logged_out"}}
 
     def auth_me(request: Request) -> tuple[int, dict[str, object]]:
-        return HTTPStatus.OK, {"data": domain_call(lambda: domain.get_developer(current_developer(request)))}
+        result = domain_call(lambda: domain.get_developer(current_developer(request)))
+        return HTTPStatus.OK, {"data": result, "id": result["id"], "name": result["display_name"],
+                               "avatarUrl": None, "role": result["role"], "developerStatus": result["status"]}
 
     def oauth_start(request: Request) -> tuple[int, dict[str, object]]:
         provider = urlsplit(request.handler.path).path.rsplit("/", 1)[-1]
@@ -169,7 +173,11 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         page_size = query_int(request, "limit", query_int(request, "page_size", 20))
         platform = query.get("os", query.get("platform", [""]))[0]
         ide_version = query.get("ideVersion", query.get("ide_version", [""]))[0]
-        return HTTPStatus.OK, {"data": domain.list_plugins(query.get("q", [""])[0], query.get("category", [""])[0], query_int(request, "page", 1), page_size, platform or None, ide_version or None)}
+        result = domain.list_plugins(query.get("q", [""])[0], query.get("category", [""])[0], query_int(request, "page", 1), page_size, platform or None, ide_version or None)
+        items = [{"id": row["id"], "name": row["name"], "summary": row["description"],
+                  "latestVersion": row["latest_version"]["version"], "publisher": row["developer"]}
+                 for row in result["items"]]
+        return HTTPStatus.OK, {"data": result, "items": items, "page": result["page"], "total": result["total"]}
 
     def public_plugin_versions(request: Request) -> tuple[int, dict[str, object]]:
         segments = path_parts(request)
@@ -247,8 +255,15 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         version_row = domain_call(lambda: domain.resolve_download_version(plugin["id"], version, ide_version, platform))
         version = version_row["version"]
         content, sha256 = domain_call(lambda: distribution.download_version(version_row["id"]))
+        token = domain_call(lambda: distribution.issue_download_token(version_row["id"]))
+        # Match expiresAt to the signed token's exact expiry.
+        encoded = token.split(".", 1)[0]
+        expires = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))["exp"]
+        download_url = settings.public_base_url.rstrip("/") + "/api/v1/download?" + urlencode({"token": token, "raw": "1"})
         distribution.record_download("plugin_version", version_row["id"], request_id=request.request_id)
-        return HTTPStatus.OK, {"data": {"plugin_id": plugin["id"], "version": version, "content_base64": base64.b64encode(content).decode("ascii"), "sha256": sha256}}
+        return HTTPStatus.OK, {"data": {"plugin_id": plugin["id"], "version": version, "content_base64": base64.b64encode(content).decode("ascii"), "sha256": sha256},
+                               "downloadUrl": download_url, "expiresAt": datetime.fromtimestamp(expires, timezone.utc).isoformat(),
+                               "sha256": sha256, "size": len(content)}
 
     def plugin_compatibility(request: Request) -> tuple[int, dict[str, object]]:
         segments = path_parts(request)
@@ -375,13 +390,15 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
         token = domain_call(lambda: distribution.issue_download_token(version_id))
         return HTTPStatus.OK, {"data": {"token": token, "expires_in": 300}}
 
-    def download(request: Request) -> tuple[int, dict[str, object]]:
+    def download(request: Request) -> tuple[int, dict[str, object] | bytes]:
         query = parse_qs(urlsplit(request.handler.path).query)
         token = query.get("token", [""])[0]
         if not token:
             raise ApiError(HTTPStatus.BAD_REQUEST, "missing_token", "token is required")
         content, sha256 = domain_call(lambda: distribution.download(token))
         distribution.record_download("plugin_version", "downloaded", request_id=request.request_id)
+        if query.get("raw", [""])[0] == "1":
+            return HTTPStatus.OK, content
         return HTTPStatus.OK, {"data": {"content_base64": base64.b64encode(content).decode("ascii"), "sha256": sha256}}
 
     def health(_: Request) -> tuple[int, dict[str, object]]:

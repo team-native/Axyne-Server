@@ -18,7 +18,7 @@ class ApiError(Exception):
         self.message = message
 
 
-Route = Callable[["Request"], tuple[int, dict[str, Any]]]
+Route = Callable[["Request"], tuple[int, dict[str, Any] | bytes]]
 
 
 class Request:
@@ -99,10 +99,11 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _write_error(self, error: ApiError, request_id: str) -> None:
         self._write(error.status, {"error": {"code": error.code, "message": error.message}}, request_id)
 
-    def _write(self, status: int, payload: dict[str, Any], request_id: Optional[str] = None) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if status != HTTPStatus.NO_CONTENT else b""
+    def _write(self, status: int, payload: dict[str, Any] | bytes, request_id: Optional[str] = None) -> None:
+        binary = isinstance(payload, bytes)
+        body = (payload if binary else json.dumps(payload, ensure_ascii=False).encode("utf-8")) if status != HTTPStatus.NO_CONTENT else b""
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", "application/octet-stream" if binary else "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         if request_id:

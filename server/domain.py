@@ -631,7 +631,12 @@ class BackendService:
     def resolve_download_version(self, plugin_ref: str, version: str = "", ide_version: str = "", platform: str = "") -> Dict[str, Any]:
         """The requested published version, or the newest stable one compatible with the IDE and platform."""
         if version:
-            return self.get_plugin_version(plugin_ref, version)
+            selected = self.get_plugin_version(plugin_ref, version)
+            if ((platform and selected["platforms"] and platform not in selected["platforms"])
+                    or (ide_version and selected["min_ide_version"] and self._compare_versions(ide_version, selected["min_ide_version"]) < 0)
+                    or (ide_version and selected["max_ide_version"] and self._compare_versions(ide_version, selected["max_ide_version"]) > 0)):
+                raise DomainError("no_compatible_version", "Requested version is not compatible with this IDE and platform", 409)
+            return selected
         with database(self.database_path) as connection:
             plugin = self._plugin_row(connection, plugin_ref)
             if plugin["status"] != "published":
