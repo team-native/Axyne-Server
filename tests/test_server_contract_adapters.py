@@ -40,12 +40,29 @@ class ContractAdapterTests(marketplace_tests.MarketplaceApiTests):
         self.assertEqual(status, 200)
         self.assertEqual((body["page"], body["total"]), (1, 1))
         legacy = body["data"]["items"][0]
-        self.assertEqual(body["items"], [{"id": legacy["id"], "name": "Preview", "summary": "UI preview", "latestVersion": "1.0.0", "publisher": "Native"}])
+        self.assertEqual(body["items"], [{"id": legacy["id"], "name": "Preview", "summary": "UI preview", "latestVersion": "1.0.0", "publisher": {"id": legacy["publisher_id"], "name": "Native"}}])
         self.assertEqual(legacy["latest_version"]["version"], "1.0.0")
         self.assertEqual(self.get("/v1/plugins?platform=windows&ide_version=0.1.0&page_size=1")[1]["items"], body["items"])
         empty = self.get("/api/v1/plugins?os=linux")[1]
         self.assertEqual((empty["items"], empty["total"]), ([], 0))
         self.assertEqual(self.get("/api/v1/plugins?page=2&limit=1")[1]["items"], [])
+
+    def test_plugin_and_public_version_details_match_contract(self):
+        status, detail = self.get("/api/v1/plugins/preview")
+        self.assertEqual(status, 200)
+        self.assertEqual({key for key in detail if key != "data"},
+                         {"id", "name", "description", "publisher", "latestVersion", "permissions", "supportedOs", "status"})
+        self.assertEqual(detail["publisher"]["name"], "Native")
+        self.assertEqual(detail["latestVersion"], "1.2.0")
+        self.assertEqual(detail["supportedOs"], ["macos"])
+
+        status, version = self.get("/api/v1/plugins/preview/versions/1.0.0")
+        self.assertEqual(status, 200)
+        self.assertEqual({key for key in version if key != "data"},
+                         {"version", "releaseNotes", "minIdeVersion", "maxIdeVersion", "supportedOs", "dependencies", "sha256"})
+        self.assertEqual(version["version"], "1.0.0")
+        self.assertEqual(version["supportedOs"], ["windows", "macos"])
+        self.assertTrue(version["sha256"])
 
     def test_me_adds_spec_fields_for_existing_roles(self):
         token = self.domain.login("dev@example.com", "correct horse").token

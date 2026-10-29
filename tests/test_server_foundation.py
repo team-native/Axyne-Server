@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import base64
 import io
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -13,7 +14,7 @@ from pathlib import Path
 
 from server.app import create_app
 from server.config import Settings
-from server.db import database
+from server.db import database, initialize
 
 
 class ServerFoundationTests(unittest.TestCase):
@@ -27,6 +28,44 @@ class ServerFoundationTests(unittest.TestCase):
                 tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("schema_migrations", tables)
             self.assertIn("plugin_versions", tables)
+
+    def test_legacy_release_rows_migrate_to_artifacts_and_publish_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "legacy.db"
+            connection = sqlite3.connect(database_path)
+            try:
+                connection.executescript("""
+                    CREATE TABLE plugin_versions (
+                        id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL, version TEXT NOT NULL,
+                        channel TEXT NOT NULL DEFAULT 'stable', status TEXT NOT NULL DEFAULT 'draft',
+                        min_ide_version TEXT, max_ide_version TEXT, platforms_json TEXT NOT NULL DEFAULT '[]',
+                        changelog TEXT NOT NULL DEFAULT '', storage_key TEXT, sha256 TEXT, size_bytes INTEGER,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    CREATE TABLE ide_releases (
+                        id TEXT PRIMARY KEY, version TEXT NOT NULL UNIQUE,
+                        channel TEXT NOT NULL DEFAULT 'stable', status TEXT NOT NULL DEFAULT 'draft',
+                        platform TEXT NOT NULL, architecture TEXT NOT NULL, storage_key TEXT,
+                        sha256 TEXT, size_bytes INTEGER, changelog TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    INSERT INTO plugin_versions(id, plugin_id, version, status, created_at)
+                    VALUES ('plugin-version', 'plugin', '1.0.0', 'published', '2025-01-02 03:04:05');
+                    INSERT INTO ide_releases(id, version, status, platform, architecture, storage_key, sha256, size_bytes, created_at)
+                    VALUES ('release', '1.0.0', 'published', 'windows', 'x64', 'releases/1.0.0.artifact', 'digest', 7, '2025-01-02 03:04:05');
+                """)
+            finally:
+                connection.close()
+
+            initialize(database_path)
+            with database(database_path) as migrated:
+                plugin = migrated.execute("SELECT permissions_json, published_at FROM plugin_versions WHERE id = 'plugin-version'").fetchone()
+                artifact = migrated.execute("SELECT os, arch, storage_key, sha256, size_bytes FROM ide_release_artifacts WHERE release_id = 'release'").fetchone()
+                versions = {row[0] for row in migrated.execute("SELECT version FROM schema_migrations")}
+            self.assertEqual(plugin["permissions_json"], "[]")
+            self.assertEqual(plugin["published_at"], "2025-01-02 03:04:05")
+            self.assertEqual(dict(artifact), {"os": "windows", "arch": "x64", "storage_key": "releases/1.0.0.artifact", "sha256": "digest", "size_bytes": 7})
+            self.assertEqual(versions, {1, 2})
 
     def test_health_and_ready_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

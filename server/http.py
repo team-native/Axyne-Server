@@ -48,6 +48,7 @@ class Request:
 class ApiHandler(BaseHTTPRequestHandler):
     routes: dict[tuple[str, str], Route] = {}
     max_body_bytes = 5 * 1024 * 1024
+    max_artifact_body_bytes = 1024 * 1024 * 1024
     request_id_header = "X-Request-ID"
 
     def do_GET(self) -> None:  # noqa: N802
@@ -62,6 +63,9 @@ class ApiHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802
         self._dispatch("DELETE")
 
+    def do_PUT(self) -> None:  # noqa: N802
+        self._dispatch("PUT")
+
     def do_OPTIONS(self) -> None:  # noqa: N802
         self._write(HTTPStatus.NO_CONTENT, {})
 
@@ -71,7 +75,11 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _dispatch(self, method: str) -> None:
         request_id = self.headers.get(self.request_id_header) or str(uuid.uuid4())
         content_length = int(self.headers.get("Content-Length", "0"))
-        if content_length > self.max_body_bytes:
+        request_path = self.path.split("?", 1)[0]
+        if request_path.startswith("/api/"):
+            request_path = request_path[4:]
+        body_limit = self.max_artifact_body_bytes if method == "PUT" and re.fullmatch(r"/v1/admin/releases/[^/]+/artifacts", request_path) else self.max_body_bytes
+        if content_length > body_limit:
             self._write_error(ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body_too_large", "Request body is too large"), request_id)
             return
         body = self.rfile.read(content_length) if content_length else b""

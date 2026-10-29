@@ -58,14 +58,15 @@ python3 -m server
 | `AXYNE_DATABASE` | `data/axyne.db` | SQLite 데이터베이스 파일 |
 | `AXYNE_REQUEST_ID_HEADER` | `X-Request-ID` | 요청 ID 헤더 이름 |
 | `AXYNE_MAX_BODY_BYTES` | `5242880` | 요청 본문 최대 크기(바이트) |
-| `AXYNE_PUBLIC_BASE_URL` | `http://127.0.0.1:8080` | OAuth callback URL 생성에 사용할 외부 주소 |
+| `AXYNE_MAX_ARTIFACT_BYTES` | `1073741824` | IDE 릴리즈 아티팩트 업로드 최대 크기(바이트) |
+| `AXYNE_PUBLIC_BASE_URL` | `http://127.0.0.1:8080` | OAuth callback 및 서명된 아티팩트 URL 생성에 사용할 외부 주소 |
 | `AXYNE_ARTIFACT_SECRET` | `development-only-change-me` | 다운로드·업로드 서명에 사용하는 키 |
 | `AXYNE_GITHUB_OAUTH_CLIENT_ID` | 비어 있음 | GitHub OAuth client ID |
 | `AXYNE_GITHUB_OAUTH_CLIENT_SECRET` | 비어 있음 | GitHub OAuth client secret |
 | `AXYNE_GOOGLE_OAUTH_CLIENT_ID` | 비어 있음 | Google OAuth client ID |
 | `AXYNE_GOOGLE_OAUTH_CLIENT_SECRET` | 비어 있음 | Google OAuth client secret |
 
-숫자 변수(`AXYNE_PORT`, `AXYNE_MAX_BODY_BYTES`)에 숫자가 아닌 값을 넣으면 서버가
+숫자 변수(`AXYNE_PORT`, `AXYNE_MAX_BODY_BYTES`, `AXYNE_MAX_ARTIFACT_BYTES`)에 숫자가 아닌 값을 넣으면 서버가
 시작되지 않습니다. 운영 환경에서는 `AXYNE_ARTIFACT_SECRET`을 반드시 별도의 무작위
 비밀값으로 설정하고 저장소에 커밋하지 마세요.
 

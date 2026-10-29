@@ -63,6 +63,17 @@ class ReleaseContractTests(unittest.TestCase):
                 call()
             self.assertEqual((raised.exception.code, raised.exception.status), ("release_not_found", 404))
 
+    def test_platform_and_architecture_match_one_artifact(self) -> None:
+        with database(self.path) as db:
+            release_id = db.execute("SELECT id FROM ide_releases WHERE version = ?", ("1.10.0",)).fetchone()["id"]
+            db.execute(
+                "INSERT INTO ide_release_artifacts(id, release_id, os, arch, storage_key, sha256, size_bytes) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("macos-arm64", release_id, "macos", "arm64", "releases/1.10.0/macos/arm64.zip", "digest", 1),
+            )
+        versions = {row["version"] for row in self.domain.list_ide_releases("stable", "windows", "arm64")}
+        self.assertNotIn("1.10.0", versions)
+        self.assertIn("2.0.0", versions)
+
     def test_latest_spec_and_legacy_query_contract(self) -> None:
         for prefix in ["/api/v1", "/v1"]:
             for query in ["os=windows&arch=x64", "platform=windows&arch=x64",
@@ -70,9 +81,11 @@ class ReleaseContractTests(unittest.TestCase):
                 with self.subTest(prefix=prefix, query=query):
                     status, body = self.get(f"{prefix}/releases/latest?{query}")
                     self.assertEqual(status, 200)
-                    self.assertEqual({key: body[key] for key in ["version", "channel", "publishedAt", "releaseNotes", "minSupportedVersion"]},
-                                     {"version": "1.10.0", "channel": "stable", "publishedAt": None,
+                    self.assertEqual({key: body[key] for key in ["version", "channel", "releaseNotes", "minSupportedVersion"]},
+                                     {"version": "1.10.0", "channel": "stable",
                                       "releaseNotes": "Release notes", "minSupportedVersion": None})
+                    self.assertIsInstance(body["publishedAt"], str)
+                    self.assertTrue(body["publishedAt"])
                     self.assertEqual(body["data"]["architecture"], "x64")
                     self.assertEqual(body["data"]["platform"], "windows")
         self.assertEqual(self.get("/api/v1/releases/latest?platform=windows")[1]["data"]["version"], "2.0.0")
@@ -108,7 +121,10 @@ class ReleaseContractTests(unittest.TestCase):
         self.assertEqual(body["page"], 2)
         self.assertEqual(body["total"], 3)
         self.assertEqual(len(body["items"]), 1)
-        self.assertEqual(body["items"][0], {"version": body["data"][1]["version"], "channel": "stable", "publishedAt": None})
+        item = body["items"][0]
+        source = next(row for row in body["data"] if row["version"] == item["version"])
+        self.assertEqual(item, {"version": source["version"], "channel": "stable", "publishedAt": source["published_at"]})
+        self.assertIsInstance(item["publishedAt"], str)
         self.assertEqual({row["version"] for row in body["data"]}, {"1.9.0", "1.10.0", "2.0.0"})
         self.assertEqual(self.get("/api/v1/releases?page=99&limit=1")[1]["items"], [])
         empty = self.get("/api/v1/releases?platform=linux")[1]
