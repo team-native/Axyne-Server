@@ -65,8 +65,18 @@ def create_handler(settings: Settings) -> Type[ApiHandler]:
 
     def auth_refresh(request: Request) -> tuple[int, dict[str, object]]:
         body = request.json()
-        result = domain_call(lambda: domain.refresh(body.get("refresh_token", "")))
-        return HTTPStatus.OK, {"data": result.as_dict()}
+        try:
+            result = domain_call(lambda: domain.refresh(body.get("refreshToken", body.get("refresh_token", ""))))
+        except ApiError as error:
+            if error.status == HTTPStatus.UNAUTHORIZED:
+                return HTTPStatus.UNAUTHORIZED, {"message": "유효하지 않은 리프레시 토큰이에요."}
+            raise
+        return HTTPStatus.OK, {
+            "accessToken": result.token,
+            "refreshToken": result.refresh_token or "",
+            "expiresIn": result.expires_in,
+            "data": result.as_dict(),
+        }
 
     def auth_logout(request: Request) -> tuple[int, dict[str, object]]:
         token = request.bearer_token()

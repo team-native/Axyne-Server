@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from server.db import database, initialize
@@ -25,6 +27,9 @@ class ServerDomainTests(unittest.TestCase):
         self.assertEqual(session.role, "developer")
         refreshed = self.service.refresh(session.refresh_token or "")
         self.assertEqual(self.service.authenticate(refreshed.token), self.developer["id"])
+        self.assertEqual(refreshed.expires_in, 3600)
+        self.assertNotEqual(refreshed.refresh_token, session.refresh_token)
+        self.assertEqual(self.service.authenticate(refreshed.refresh_token or "", "refresh"), self.developer["id"])
         with self.assertRaises(DomainError):
             self.service.refresh(session.refresh_token or "")
         self.service.revoke_session(session.token)
@@ -33,6 +38,39 @@ class ServerDomainTests(unittest.TestCase):
         with self.assertRaises(DomainError) as error:
             self.service.login("dev@example.com", "wrong password")
         self.assertEqual(error.exception.code, "invalid_credentials")
+
+    def test_refresh_token_is_consumed_once_concurrently(self) -> None:
+        session = self.service.login("dev@example.com", "correct horse")
+        refresh_token = session.refresh_token or ""
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(self.service.refresh, refresh_token) for _ in range(2)]
+            outcomes = []
+            for future in futures:
+                try:
+                    outcomes.append(future.result())
+                except DomainError:
+                    outcomes.append(None)
+        self.assertEqual(sum(outcome is not None for outcome in outcomes), 1)
+        self.assertEqual(sum(outcome is None for outcome in outcomes), 1)
+
+    def test_refresh_rolls_back_if_replacement_cannot_be_stored(self) -> None:
+        session = self.service.login("dev@example.com", "correct horse")
+        refresh_token = session.refresh_token or ""
+        with database(self.path) as connection:
+            connection.execute(
+                "CREATE TRIGGER reject_refresh_replacement "
+                "BEFORE INSERT ON sessions WHEN NEW.token_kind = 'refresh' "
+                "BEGIN SELECT RAISE(ABORT, 'refresh replacement rejected'); END"
+            )
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.service.refresh(refresh_token)
+        self.assertEqual(self.service.authenticate(refresh_token, "refresh"), self.developer["id"])
+
+        with database(self.path) as connection:
+            connection.execute("DROP TRIGGER reject_refresh_replacement")
+        rotated = self.service.refresh(refresh_token)
+        self.assertTrue(rotated.refresh_token)
 
     def test_suspended_developer_cannot_refresh(self) -> None:
         session = self.service.login("dev@example.com", "correct horse")
