@@ -13,7 +13,7 @@ from pathlib import Path
 
 from server.app import create_app
 from server.config import Settings
-from server.db import connect
+from server.db import database
 
 
 class ServerFoundationTests(unittest.TestCase):
@@ -23,7 +23,7 @@ class ServerFoundationTests(unittest.TestCase):
             settings = Settings(database_path=database_path)
             create_app(settings)
             create_app(settings)
-            with connect(database_path) as connection:
+            with database(database_path) as connection:
                 tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("schema_migrations", tables)
             self.assertIn("plugin_versions", tables)
