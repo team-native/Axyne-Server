@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS plugin_versions (
     max_ide_version TEXT,
     platforms_json TEXT NOT NULL DEFAULT '[]',
     changelog TEXT NOT NULL DEFAULT '',
+    permissions_json TEXT NOT NULL DEFAULT '[]',
+    published_at TEXT,
     storage_key TEXT,
     sha256 TEXT,
     size_bytes INTEGER,
@@ -93,7 +95,23 @@ CREATE TABLE IF NOT EXISTS ide_releases (
     sha256 TEXT,
     size_bytes INTEGER,
     changelog TEXT NOT NULL DEFAULT '',
+    min_supported_version TEXT,
+    published_at TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS ide_release_artifacts (
+    id TEXT PRIMARY KEY,
+    release_id TEXT NOT NULL REFERENCES ide_releases(id) ON DELETE CASCADE,
+    os TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    storage_key TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    file_name TEXT NOT NULL DEFAULT '',
+    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (release_id, os, arch)
 );
 
 CREATE TABLE IF NOT EXISTS audit_logs (
@@ -162,6 +180,24 @@ def initialize(path: Path) -> None:
         session_columns = {row["name"] for row in connection.execute("PRAGMA table_info(sessions)").fetchall()}
         if "token_kind" not in session_columns:
             connection.execute("ALTER TABLE sessions ADD COLUMN token_kind TEXT NOT NULL DEFAULT 'access'")
+        plugin_version_columns = {row["name"] for row in connection.execute("PRAGMA table_info(plugin_versions)").fetchall()}
+        if "permissions_json" not in plugin_version_columns:
+            connection.execute("ALTER TABLE plugin_versions ADD COLUMN permissions_json TEXT NOT NULL DEFAULT '[]'")
+        if "published_at" not in plugin_version_columns:
+            connection.execute("ALTER TABLE plugin_versions ADD COLUMN published_at TEXT")
+        connection.execute("UPDATE plugin_versions SET published_at = created_at WHERE status = 'published' AND published_at IS NULL")
+        release_columns = {row["name"] for row in connection.execute("PRAGMA table_info(ide_releases)").fetchall()}
+        if "published_at" not in release_columns:
+            connection.execute("ALTER TABLE ide_releases ADD COLUMN published_at TEXT")
+        if "min_supported_version" not in release_columns:
+            connection.execute("ALTER TABLE ide_releases ADD COLUMN min_supported_version TEXT")
+        connection.execute("UPDATE ide_releases SET published_at = created_at WHERE status = 'published' AND published_at IS NULL")
+        connection.execute(
+            """INSERT INTO ide_release_artifacts(id, release_id, os, arch, storage_key, sha256, size_bytes)
+               SELECT 'legacy-' || id, id, platform, architecture, storage_key, sha256, size_bytes
+               FROM ide_releases WHERE storage_key IS NOT NULL AND sha256 IS NOT NULL AND size_bytes IS NOT NULL
+               ON CONFLICT(release_id, os, arch) DO NOTHING"""
+        )
         connection.executescript(
             """
             CREATE TRIGGER IF NOT EXISTS developers_role_guard_insert
@@ -182,4 +218,4 @@ def initialize(path: Path) -> None:
             BEGIN SELECT RAISE(ABORT, 'invalid session token kind'); END;
             """
         )
-        connection.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (1)")
+        connection.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES (1), (2)")

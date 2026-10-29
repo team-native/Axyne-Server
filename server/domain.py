@@ -237,7 +237,7 @@ class BackendService:
                 raise DomainError("version_not_found", "Plugin version was not found", 404)
             if row["status"] != "pending" or not row["storage_key"]:
                 raise DomainError("invalid_version_transition", "Only pending versions with an artifact can be approved", 409)
-            connection.execute("UPDATE plugin_versions SET status = 'published' WHERE id = ?", (row["id"],))
+            connection.execute("UPDATE plugin_versions SET status = 'published', published_at = COALESCE(published_at, CURRENT_TIMESTAMP) WHERE id = ?", (row["id"],))
             connection.execute("UPDATE plugins SET status = 'published', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (plugin["id"],))
             self._audit(connection, actor_id, "approve", "plugin_version", row["id"], {})
 
@@ -265,25 +265,33 @@ class BackendService:
                 connection.execute("UPDATE plugin_versions SET status = 'blocked' WHERE plugin_id = ?", (plugin["id"],))
             self._audit(connection, actor_id, "block" if blocked else "unblock", "plugin", plugin["id"], {"reason": reason})
 
-    def create_ide_release(self, actor_id: str, version: str, platform: str, architecture: str, channel: str = "stable", changelog: str = "") -> Dict[str, Any]:
+    def create_ide_release(self, actor_id: str, version: str, platform: str, architecture: str, channel: str = "stable", changelog: str = "", min_supported_version: Optional[str] = None) -> Dict[str, Any]:
         self.require_role(actor_id, "admin")
         release_id = str(uuid.uuid4())
         with database(self.database_path) as connection:
             try:
-                connection.execute("INSERT INTO ide_releases(id, version, channel, platform, architecture, changelog, status) VALUES (?, ?, ?, ?, ?, ?, 'draft')", (release_id, version, channel, platform, architecture, changelog))
+                connection.execute("INSERT INTO ide_releases(id, version, channel, platform, architecture, changelog, min_supported_version, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'draft')", (release_id, version, channel, platform, architecture, changelog, min_supported_version))
             except Exception as exc:
                 if "UNIQUE constraint failed" in str(exc):
                     raise DomainError("release_exists", "Release version already exists", 409) from exc
                 raise
             self._audit(connection, actor_id, "create", "ide_release", release_id, {"version": version})
-        return {"id": release_id, "version": version, "channel": channel, "platform": platform, "architecture": architecture, "status": "draft"}
+        return {"id": release_id, "version": version, "channel": channel, "platform": platform, "architecture": architecture, "min_supported_version": min_supported_version, "status": "draft"}
 
     def get_ide_release(self, version: str, include_unpublished: bool = False, actor_id: Optional[str] = None) -> Dict[str, Any]:
         with database(self.database_path) as connection:
             row = connection.execute("SELECT * FROM ide_releases WHERE version = ?", (version,)).fetchone()
+            artifacts = connection.execute(
+                "SELECT os, arch, size_bytes AS size, sha256 FROM ide_release_artifacts WHERE release_id = ? ORDER BY os, arch",
+                (row["id"],),
+            ).fetchall() if row else []
         if not row or (row["status"] != "published" and not include_unpublished):
             raise DomainError("release_not_found", "Release was not found", 404)
-        return dict(row)
+        result = dict(row)
+        result["artifacts"] = [dict(item) for item in artifacts]
+        if row["storage_key"] and not any(item["os"] == row["platform"] and item["arch"] == row["architecture"] for item in result["artifacts"]):
+            result["artifacts"].append({"os": row["platform"], "arch": row["architecture"], "size": row["size_bytes"], "sha256": row["sha256"]})
+        return result
 
     def publish_ide_release_admin(self, actor_id: str, version: str) -> Dict[str, Any]:
         self.require_role(actor_id, "admin")
@@ -291,9 +299,10 @@ class BackendService:
             row = connection.execute("SELECT id, status, storage_key FROM ide_releases WHERE version = ?", (version,)).fetchone()
             if not row:
                 raise DomainError("release_not_found", "Release was not found", 404)
-            if row["status"] != "draft" or not row["storage_key"]:
+            artifact_count = connection.execute("SELECT COUNT(*) FROM ide_release_artifacts WHERE release_id = ?", (row["id"],)).fetchone()[0]
+            if row["status"] != "draft" or (not row["storage_key"] and artifact_count == 0):
                 raise DomainError("invalid_release_transition", "Only draft releases with an artifact can be published", 409)
-            connection.execute("UPDATE ide_releases SET status = 'published' WHERE version = ?", (version,))
+            connection.execute("UPDATE ide_releases SET status = 'published', published_at = CURRENT_TIMESTAMP WHERE version = ?", (version,))
             self._audit(connection, actor_id, "publish", "ide_release", version, {})
         return self.get_ide_release(version, include_unpublished=True)
 
@@ -305,17 +314,12 @@ class BackendService:
                 raise DomainError("release_not_found", "Release was not found", 404)
             self._audit(connection, actor_id, "withdraw", "ide_release", version, {})
 
-    def latest_release(self, channel: str = "stable", platform: Optional[str] = None) -> Dict[str, Any]:
-        with database(self.database_path) as connection:
-            clauses = ["status = 'published'", "channel = ?"]
-            values: List[Any] = [channel]
-            if platform:
-                clauses.append("platform = ?")
-                values.append(platform)
-            rows = connection.execute(f"SELECT * FROM ide_releases WHERE {' AND '.join(clauses)}", values).fetchall()
+    def latest_release(self, channel: str = "stable", platform: Optional[str] = None, architecture: Optional[str] = None) -> Dict[str, Any]:
+        rows = self.list_ide_releases(channel, platform, architecture)
         if not rows:
             raise DomainError("release_not_found", "No matching release was found", 404)
-        return dict(max(rows, key=lambda row: self._version_key(row["version"])))
+        selected = max(rows, key=lambda row: self._version_key(row["version"]))
+        return self.get_ide_release(selected["version"])
 
     @staticmethod
     def _version_key(value: str) -> tuple[int, int, int, str]:
@@ -324,8 +328,8 @@ class BackendService:
         numbers += [0] * (3 - len(numbers))
         return numbers[0], numbers[1], numbers[2], parts[1] if len(parts) > 1 else ""
 
-    def update_check(self, current_version: str, channel: str = "stable", platform: Optional[str] = None) -> Dict[str, Any]:
-        latest = self.latest_release(channel, platform)
+    def update_check(self, current_version: str, channel: str = "stable", platform: Optional[str] = None, architecture: Optional[str] = None) -> Dict[str, Any]:
+        latest = self.latest_release(channel, platform, architecture)
         return {"update_available": self._compare_versions(latest["version"], current_version) > 0, "current_version": current_version, "latest": latest}
 
     @staticmethod
@@ -444,7 +448,13 @@ class BackendService:
         max_ide_version: Optional[str] = None,
         platforms: Optional[List[str]] = None,
         changelog: str = "",
+        permissions: Optional[List[str]] = None,
+        dependencies: Optional[List[Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
+        if permissions is not None and (not isinstance(permissions, list) or not all(isinstance(item, str) for item in permissions)):
+            raise DomainError("invalid_permissions", "permissions must be a list of strings", 400)
+        if dependencies is not None and (not isinstance(dependencies, list) or any(not isinstance(item, dict) or not isinstance(item.get("pluginId"), str) or not isinstance(item.get("versionRange"), str) for item in dependencies)):
+            raise DomainError("invalid_dependencies", "dependencies must contain pluginId and versionRange", 400)
         with database(self.database_path) as connection:
             plugin = connection.execute("SELECT * FROM plugins WHERE slug = ?", (plugin_slug,)).fetchone()
             if not plugin:
@@ -455,10 +465,15 @@ class BackendService:
                 connection.execute(
                     """INSERT INTO plugin_versions(
                         id, plugin_id, version, channel, min_ide_version, max_ide_version,
-                        platforms_json, changelog
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (version_id, plugin["id"], version, channel, min_ide_version, max_ide_version, json.dumps(platforms or []), changelog),
+                        platforms_json, changelog, permissions_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (version_id, plugin["id"], version, channel, min_ide_version, max_ide_version, json.dumps(platforms or []), changelog, json.dumps(permissions or [])),
                 )
+                for dependency in dependencies or []:
+                    target = connection.execute("SELECT slug FROM plugins WHERE id = ? OR slug = ?", (dependency["pluginId"], dependency["pluginId"])).fetchone()
+                    if not target:
+                        raise DomainError("dependency_not_found", f"Dependency plugin was not found: {dependency['pluginId']}", 404)
+                    connection.execute("INSERT INTO plugin_dependencies(plugin_version_id, dependency_plugin_slug, version_range) VALUES (?, ?, ?)", (version_id, target["slug"], dependency["versionRange"]))
             except Exception as exc:
                 if "UNIQUE constraint failed" in str(exc):
                     raise DomainError("version_taken", "Plugin version already exists for this channel", 409) from exc
@@ -474,7 +489,7 @@ class BackendService:
             if not row:
                 raise DomainError("version_not_found", "Plugin version was not found", 404)
             self._require_owner(connection, row["id"], actor_id)
-            connection.execute("UPDATE plugin_versions SET status = 'published' WHERE id = ?", (version_id,))
+            connection.execute("UPDATE plugin_versions SET status = 'published', published_at = COALESCE(published_at, CURRENT_TIMESTAMP) WHERE id = ?", (version_id,))
             connection.execute("UPDATE plugins SET status = 'published', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (row["id"],))
 
     def publish_plugin_version_ref(self, actor_id: str, plugin_ref: str, version: str) -> None:
@@ -510,23 +525,29 @@ class BackendService:
         release_id = str(uuid.uuid4())
         with database(self.database_path) as connection:
             connection.execute(
-                "INSERT INTO ide_releases(id, version, channel, platform, architecture, changelog, status) VALUES (?, ?, ?, ?, ?, ?, 'published')",
+                "INSERT INTO ide_releases(id, version, channel, platform, architecture, changelog, status, published_at) VALUES (?, ?, ?, ?, ?, ?, 'published', CURRENT_TIMESTAMP)",
                 (release_id, version, channel, platform, architecture, changelog),
             )
         return {"id": release_id, "version": version, "channel": channel, "status": "published"}
 
-    def list_ide_releases(self, channel: Optional[str] = None, platform: Optional[str] = None) -> List[Dict[str, Any]]:
-        clauses = ["status = 'published'"]
-        values: List[str] = []
+    def list_ide_releases(self, channel: Optional[str] = None, platform: Optional[str] = None, architecture: Optional[str] = None) -> List[Dict[str, Any]]:
+        clauses = ["r.status = 'published'"]
+        values: List[Any] = []
         if channel:
-            clauses.append("channel = ?")
+            clauses.append("r.channel = ?")
             values.append(channel)
-        if platform:
-            clauses.append("platform = ?")
-            values.append(platform)
+        if platform and architecture:
+            clauses.append("(EXISTS (SELECT 1 FROM ide_release_artifacts a WHERE a.release_id = r.id AND a.os = ? AND a.arch = ?) OR (r.platform = ? AND r.architecture = ?))")
+            values.extend((platform, architecture, platform, architecture))
+        elif platform:
+            clauses.append("(EXISTS (SELECT 1 FROM ide_release_artifacts a WHERE a.release_id = r.id AND a.os = ?) OR r.platform = ?)")
+            values.extend((platform, platform))
+        elif architecture:
+            clauses.append("(EXISTS (SELECT 1 FROM ide_release_artifacts a WHERE a.release_id = r.id AND a.arch = ?) OR r.architecture = ?)")
+            values.extend((architecture, architecture))
         with database(self.database_path) as connection:
             rows = connection.execute(
-                f"SELECT id, version, channel, platform, architecture, sha256, size_bytes, changelog FROM ide_releases WHERE {' AND '.join(clauses)} ORDER BY created_at DESC",
+                f"SELECT r.id, r.version, r.channel, r.platform, r.architecture, r.sha256, r.size_bytes, r.changelog, r.min_supported_version, COALESCE(r.published_at, r.created_at) AS published_at FROM ide_releases r WHERE {' AND '.join(clauses)} ORDER BY r.created_at DESC",
                 values,
             ).fetchall()
         return [dict(row) for row in rows]
@@ -556,7 +577,7 @@ class BackendService:
         matches = [item for item in self.compatible_plugins(ide_version, platform, channel) if item["slug"] == plugin["slug"]]
         return {"plugin_id": plugin["id"], "slug": plugin["slug"], "compatible": bool(matches), "versions": matches}
 
-    def list_plugins(self, query: str = "", category: str = "", page: int = 1, page_size: int = 20) -> Dict[str, Any]:
+    def list_plugins(self, query: str = "", category: str = "", page: int = 1, page_size: int = 20, platform: Optional[str] = None, ide_version: Optional[str] = None) -> Dict[str, Any]:
         page = max(page, 1)
         page_size = min(max(page_size, 1), 100)
         pattern = f"%{query}%"
@@ -567,12 +588,90 @@ class BackendService:
             values.append(category)
         where = " AND ".join(clauses)
         with database(self.database_path) as connection:
-            total = connection.execute(f"SELECT COUNT(*) FROM plugins p WHERE {where}", values).fetchone()[0]
             rows = connection.execute(
-                f"SELECT p.id, p.slug, p.name, p.description, p.category, p.license, p.updated_at FROM plugins p WHERE {where} ORDER BY p.name LIMIT ? OFFSET ?",
-                values + [page_size, (page - 1) * page_size],
+                f"""SELECT p.id, p.slug, p.name, p.description, p.category, p.license, p.updated_at, d.id AS publisher_id, d.display_name AS developer
+                    FROM plugins p JOIN developers d ON d.id = p.owner_id WHERE {where} ORDER BY p.name""",
+                values,
             ).fetchall()
-        return {"items": [dict(row) for row in rows], "page": page, "page_size": page_size, "total": total}
+            items: List[Dict[str, Any]] = []
+            for row in rows:
+                latest = self._latest_published_version(connection, row["id"], platform, ide_version)
+                if latest is None:
+                    continue
+                item = dict(row)
+                item["latest_version"] = latest
+                item["download_count"] = self._download_count(connection, row["id"])
+                items.append(item)
+        total = len(items)
+        start = (page - 1) * page_size
+        return {"items": items[start:start + page_size], "page": page, "page_size": page_size, "total": total}
+
+    def _latest_published_version(self, connection: Any, plugin_id: str, platform: Optional[str] = None, ide_version: Optional[str] = None, channel: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Newest published version, optionally restricted to an IDE version, platform and channel."""
+        rows = connection.execute(
+            "SELECT id, version, channel, min_ide_version, max_ide_version, platforms_json, changelog, permissions_json, published_at, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ? AND status = 'published'",
+            (plugin_id,),
+        ).fetchall()
+        candidates = []
+        for row in rows:
+            if channel and row["channel"] != channel:
+                continue
+            platforms = json.loads(row["platforms_json"] or "[]")
+            if platform and platforms and platform not in platforms:
+                continue
+            if ide_version and row["min_ide_version"] and self._compare_versions(ide_version, row["min_ide_version"]) < 0:
+                continue
+            if ide_version and row["max_ide_version"] and self._compare_versions(ide_version, row["max_ide_version"]) > 0:
+                continue
+            candidates.append(row)
+        if not candidates:
+            return None
+        best = candidates[0]
+        for row in candidates[1:]:
+            if self._compare_versions(row["version"], best["version"]) > 0:
+                best = row
+        return self._version_dict(best)
+
+    @staticmethod
+    def _download_count(connection: Any, plugin_id: str) -> int:
+        return connection.execute(
+            "SELECT COUNT(*) FROM download_events e JOIN plugin_versions v ON e.resource_type = 'plugin_version' AND e.resource_id = v.id WHERE v.plugin_id = ?",
+            (plugin_id,),
+        ).fetchone()[0]
+
+    def list_public_plugin_versions(self, plugin_ref: str, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
+        page = max(page, 1)
+        page_size = min(max(page_size, 1), 100)
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            if plugin["status"] != "published":
+                raise DomainError("plugin_not_found", "Plugin was not found", 404)
+            rows = connection.execute(
+                "SELECT id, version, channel, status, min_ide_version, max_ide_version, platforms_json, changelog, permissions_json, published_at, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ? AND status = 'published'",
+                (plugin["id"],),
+            ).fetchall()
+        ordered = sorted(rows, key=lambda row: (_release_order(row["version"]), row["created_at"] or ""), reverse=True)
+        total = len(ordered)
+        start = (page - 1) * page_size
+        return {"items": [self._version_dict(row) for row in ordered[start:start + page_size]], "page": page, "page_size": page_size, "total": total}
+
+    def resolve_download_version(self, plugin_ref: str, version: str = "", ide_version: str = "", platform: str = "") -> Dict[str, Any]:
+        """The requested published version, or the newest stable one compatible with the IDE and platform."""
+        if version:
+            selected = self.get_plugin_version(plugin_ref, version)
+            if ((platform and selected["platforms"] and platform not in selected["platforms"])
+                    or (ide_version and selected["min_ide_version"] and self._compare_versions(ide_version, selected["min_ide_version"]) < 0)
+                    or (ide_version and selected["max_ide_version"] and self._compare_versions(ide_version, selected["max_ide_version"]) > 0)):
+                raise DomainError("no_compatible_version", "Requested version is not compatible with this IDE and platform", 409)
+            return selected
+        with database(self.database_path) as connection:
+            plugin = self._plugin_row(connection, plugin_ref)
+            if plugin["status"] != "published":
+                raise DomainError("plugin_not_found", "Plugin was not found", 404)
+            latest = self._latest_published_version(connection, plugin["id"], platform or None, ide_version or None, "stable")
+        if latest is None:
+            raise DomainError("no_compatible_version", "No published version is compatible with this IDE and platform", 409)
+        return latest
 
     def get_plugin(self, plugin_ref: str, include_versions: bool = True, actor_id: Optional[str] = None) -> Dict[str, Any]:
         with database(self.database_path) as connection:
@@ -581,10 +680,17 @@ class BackendService:
                 raise DomainError("plugin_not_found", "Plugin was not found", 404)
             if actor_id != plugin["owner_id"] and plugin["status"] != "published":
                 raise DomainError("plugin_not_found", "Plugin was not found", 404)
-            result = {key: plugin[key] for key in ("id", "slug", "name", "description", "category", "license")}
+            result = {key: plugin[key] for key in ("id", "slug", "name", "description", "category", "license", "status")}
+            developer = connection.execute("SELECT id, display_name FROM developers WHERE id = ?", (plugin["owner_id"],)).fetchone()
+            result["publisher"] = {"id": developer["id"], "name": developer["display_name"]} if developer else {"id": plugin["owner_id"], "name": ""}
+            result["developer"] = developer["display_name"] if developer else ""
+            result["latest_version"] = self._latest_published_version(connection, plugin["id"])
+            result["permissions"] = result["latest_version"].get("permissions", []) if result["latest_version"] else []
+            result["supported_os"] = result["latest_version"].get("platforms", []) if result["latest_version"] else []
+            result["download_count"] = self._download_count(connection, plugin["id"])
             if include_versions:
                 version_clause = "" if actor_id == plugin["owner_id"] else " AND status = 'published'"
-                versions = connection.execute(f"SELECT id, version, channel, status, min_ide_version, max_ide_version, platforms_json, changelog, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ?{version_clause} ORDER BY created_at DESC", (plugin["id"],)).fetchall()
+                versions = connection.execute(f"SELECT id, version, channel, status, min_ide_version, max_ide_version, platforms_json, changelog, permissions_json, published_at, sha256, size_bytes, created_at FROM plugin_versions WHERE plugin_id = ?{version_clause} ORDER BY created_at DESC", (plugin["id"],)).fetchall()
                 result["versions"] = [self._version_dict(row, public=actor_id != plugin["owner_id"]) for row in versions]
             return result
 
@@ -625,7 +731,13 @@ class BackendService:
                 raise DomainError("forbidden", "Plugin ownership is required", 403)
             if actor_id is None and (plugin["status"] != "published" or row["status"] != "published"):
                 raise DomainError("version_not_found", "Plugin version was not found", 404)
-            return self._version_dict(row, public=actor_id is None)
+            result = self._version_dict(row, public=actor_id is None)
+            dependencies = connection.execute(
+                "SELECT p.id AS plugin_id, d.version_range FROM plugin_dependencies d JOIN plugins p ON p.slug = d.dependency_plugin_slug WHERE d.plugin_version_id = ? ORDER BY p.id",
+                (row["id"],),
+            ).fetchall()
+            result["dependencies"] = [{"pluginId": item["plugin_id"], "versionRange": item["version_range"]} for item in dependencies]
+            return result
 
     def delete_plugin_version(self, actor_id: str, plugin_ref: str, version: str) -> None:
         with database(self.database_path) as connection:
@@ -656,8 +768,10 @@ class BackendService:
         value = dict(row)
         if "platforms_json" in value:
             value["platforms"] = json.loads(value.pop("platforms_json") or "[]")
+        if "permissions_json" in value:
+            value["permissions"] = json.loads(value.pop("permissions_json") or "[]")
         if public:
-            for key in ("storage_key", "sha256", "size_bytes"):
+            for key in ("storage_key", "size_bytes"):
                 value.pop(key, None)
         return value
 
@@ -680,7 +794,14 @@ class BackendService:
 
     @staticmethod
     def _compare_versions(left: str, right: str) -> int:
-        def parts(value: str) -> List[int]:
-            return [int(piece) if piece.isdigit() else 0 for piece in value.split(".")[:3]] + [0, 0, 0]
+        left_key, right_key = _release_order(left), _release_order(right)
+        return (left_key > right_key) - (left_key < right_key)
 
-        return (parts(left) > parts(right)) - (parts(left) < parts(right))
+
+def _release_order(value: str) -> tuple:
+    """Semantic version order: numeric MAJOR.MINOR.PATCH, a pre-release sorts below its release."""
+    core = value.split("+", 1)[0]
+    base, _, pre = core.partition("-")
+    numbers = [int(piece) if piece.isdigit() else 0 for piece in base.split(".")[:3]]
+    numbers += [0] * (3 - len(numbers))
+    return (numbers[0], numbers[1], numbers[2], 0 if pre else 1, pre)
