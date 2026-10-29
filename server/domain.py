@@ -56,6 +56,7 @@ class Session:
     role: str = "developer"
     refresh_token: Optional[str] = None
     refresh_expires_at: Optional[str] = None
+    expires_in: int = 0
 
     def as_dict(self) -> Dict[str, Any]:
         value: Dict[str, Any] = {"developer_id": self.developer_id, "role": self.role, "access_token": self.token, "token": self.token, "expires_at": self.expires_at}
@@ -106,7 +107,7 @@ class BackendService:
                 raise DomainError("invalid_credentials", "Email or password is incorrect", 401)
             access = self._issue_session(connection, row["id"], "access", timedelta(hours=ttl_hours))
             refresh = self._issue_session(connection, row["id"], "refresh", timedelta(days=30))
-            return Session(row["id"], access.token, access.expires_at, "access", row["role"], refresh.token, refresh.expires_at)
+            return Session(row["id"], access.token, access.expires_at, "access", row["role"], refresh.token, refresh.expires_at, access.expires_in)
 
     @staticmethod
     def _issue_session(connection: Any, developer_id: str, token_kind: str, lifetime: timedelta) -> Session:
@@ -116,7 +117,7 @@ class BackendService:
             "INSERT INTO sessions(id, developer_id, token_digest, token_kind, expires_at) VALUES (?, ?, ?, ?, ?)",
             (str(uuid.uuid4()), developer_id, _token_digest(token), token_kind, _stamp(expires)),
         )
-        return Session(developer_id, token, _stamp(expires), token_kind)
+        return Session(developer_id, token, _stamp(expires), token_kind, expires_in=int(lifetime.total_seconds()))
 
     def authenticate(self, token: str, token_kind: str = "access") -> str:
         with database(self.database_path) as connection:
@@ -132,15 +133,23 @@ class BackendService:
 
     def refresh(self, refresh_token: str) -> Session:
         with database(self.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
             developer_id = self.authenticate(refresh_token, "refresh")
             row = connection.execute("SELECT role, status FROM developers WHERE id = ?", (developer_id,)).fetchone()
             if not row:
                 raise DomainError("developer_not_found", "Developer was not found", 404)
             if row["status"] != "active":
                 raise DomainError("developer_suspended", "Developer account is suspended", 403)
-            connection.execute("UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE token_digest = ? AND token_kind = 'refresh'", (_token_digest(refresh_token),))
-            access = self._issue_session(connection, developer_id, "access", timedelta(hours=24))
-            return Session(developer_id, access.token, access.expires_at, "access", row["role"])
+            rotated = connection.execute(
+                "UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP "
+                "WHERE token_digest = ? AND token_kind = 'refresh' AND revoked_at IS NULL",
+                (_token_digest(refresh_token),),
+            )
+            if rotated.rowcount != 1:
+                raise DomainError("invalid_session", "Session is invalid", 401)
+            access = self._issue_session(connection, developer_id, "access", timedelta(hours=1))
+            refresh = self._issue_session(connection, developer_id, "refresh", timedelta(days=30))
+            return Session(developer_id, access.token, access.expires_at, "access", row["role"], refresh.token, refresh.expires_at, access.expires_in)
 
     def revoke_session(self, token: str) -> None:
         with database(self.database_path) as connection:

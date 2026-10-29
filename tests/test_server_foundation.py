@@ -67,6 +67,52 @@ class ServerFoundationTests(unittest.TestCase):
                 thread.join(timeout=2)
                 server.server_close()
 
+    def test_auth_refresh_returns_rotated_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = Settings(database_path=Path(directory) / "axyne.db")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), create_app(settings))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                connection = HTTPConnection(*server.server_address)
+                headers = {"Content-Type": "application/json"}
+                connection.request(
+                    "POST", "/api/v1/auth/register",
+                    json.dumps({"email": "refresh@example.com", "display_name": "Refresh", "password": "correct horse"}),
+                    headers,
+                )
+                self.assertEqual(connection.getresponse().status, 201)
+                connection.request(
+                    "POST", "/api/v1/auth/login",
+                    json.dumps({"email": "refresh@example.com", "password": "correct horse"}),
+                    headers,
+                )
+                login_response = connection.getresponse()
+                self.assertEqual(login_response.status, 200)
+                original_refresh = json.loads(login_response.read())["data"]["refresh_token"]
+
+                connection.request("POST", "/api/v1/auth/refresh", json.dumps({"refreshToken": original_refresh}), headers)
+                refreshed_response = connection.getresponse()
+                self.assertEqual(refreshed_response.status, 200)
+                refreshed = json.loads(refreshed_response.read())
+                self.assertTrue(refreshed["accessToken"])
+                self.assertTrue(refreshed["refreshToken"])
+                self.assertEqual(refreshed["expiresIn"], 3600)
+                self.assertNotEqual(refreshed["refreshToken"], original_refresh)
+                self.assertIn("data", refreshed)
+
+                connection.request("POST", "/api/v1/auth/refresh", json.dumps({"refreshToken": original_refresh}), headers)
+                invalid_response = connection.getresponse()
+                self.assertEqual(invalid_response.status, 401)
+                self.assertEqual(json.loads(invalid_response.read()), {"message": "유효하지 않은 리프레시 토큰이에요."})
+                connection.request("POST", "/api/v1/auth/refresh", json.dumps({"refreshToken": refreshed["refreshToken"]}), headers)
+                self.assertEqual(connection.getresponse().status, 200)
+                connection.close()
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+                server.server_close()
+
     def test_domain_http_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(database_path=Path(directory) / "axyne.db")
