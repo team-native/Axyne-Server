@@ -9,6 +9,7 @@ import io
 import json
 import re
 import secrets
+import threading
 import time
 import uuid
 import zipfile
@@ -351,14 +352,29 @@ class FixedWindowRateLimiter:
         self.limit = limit
         self.window_seconds = window_seconds
         self._windows: Dict[str, Tuple[int, int]] = {}
+        self._lock = threading.Lock()
+        self._operations = 0
 
     def allow(self, key: str) -> bool:
-        now = int(time.time())
-        window = now // self.window_seconds
-        current_window, count = self._windows.get(key, (window, 0))
-        if current_window != window:
-            count = 0
-            current_window = window
-        count += 1
-        self._windows[key] = (current_window, count)
-        return count <= self.limit
+        allowed, _ = self.check(key)
+        return allowed
+
+    def check(self, key: str) -> Tuple[bool, int]:
+        with self._lock:
+            now = int(time.time())
+            window = now // self.window_seconds
+            self._operations += 1
+            if self._operations % 512 == 0:
+                self._windows = {
+                    bucket: value for bucket, value in self._windows.items()
+                    if value[0] == window
+                }
+            current_window, count = self._windows.get(key, (window, 0))
+            if current_window != window:
+                count = 0
+            count += 1
+            self._windows[key] = (window, count)
+            if count <= self.limit:
+                return True, 0
+            retry_after = max(1, (window + 1) * self.window_seconds - now)
+            return False, retry_after
