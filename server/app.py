@@ -12,17 +12,35 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from .config import Settings
 from .db import initialize
-from .distribution import DistributionService
+from .distribution import DistributionService, FixedWindowRateLimiter
 from .domain import BackendService, DomainError
 from .http import ApiError, ApiHandler, Request, serve
 from .storage import LocalArtifactStorage
 
 
 def create_handler(settings: Settings) -> Type[ApiHandler]:
+    request_rate_limiter = FixedWindowRateLimiter()
+
     class Handler(ApiHandler):
         max_body_bytes = settings.max_body_bytes
         max_artifact_body_bytes = settings.max_artifact_bytes
         request_id_header = settings.request_id_header
+        rate_limiter = request_rate_limiter
+        rate_limited_routes = (
+            ("POST", "/v1/auth/register"),
+            ("POST", "/v1/auth/login"),
+            ("GET", "/v1/auth/oauth/*"),
+            ("GET", "/v1/auth/oauth/*/callback"),
+            ("GET", "/v1/plugins/search"),
+            ("GET", "/v1/plugins/*/download"),
+            ("GET", "/v1/releases/*/download"),
+            ("GET", "/v1/download"),
+            ("POST", "/v1/plugins/upload"),
+            ("POST", "/v1/developer/plugins/*/versions/*/upload-url"),
+            ("POST", "/v1/admin/releases/*/artifacts"),
+            ("POST", "/v1/admin/releases/*/artifacts/upload-url"),
+            ("PUT", "/v1/admin/releases/*/artifacts"),
+        )
 
     domain = BackendService(settings.database_path, oauth_settings=settings)
     distribution = DistributionService(settings.database_path, LocalArtifactStorage(settings.database_path.parent / "artifacts"), secret=settings.artifact_secret.encode("utf-8"))

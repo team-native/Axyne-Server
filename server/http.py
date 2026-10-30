@@ -50,6 +50,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     max_body_bytes = 5 * 1024 * 1024
     max_artifact_body_bytes = 1024 * 1024 * 1024
     request_id_header = "X-Request-ID"
+    rate_limiter: Any = None
+    rate_limited_routes: tuple[tuple[str, str], ...] = ()
 
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch("GET")
@@ -82,6 +84,23 @@ class ApiHandler(BaseHTTPRequestHandler):
         if content_length > body_limit:
             self._write_error(ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body_too_large", "Request body is too large"), request_id)
             return
+        if self.rate_limiter is not None:
+            for route_method, route_pattern in self.rate_limited_routes:
+                pattern = "^" + re.escape(route_pattern).replace(r"\*", "[^/]+") + "$"
+                if route_method == method and re.fullmatch(pattern, request_path):
+                    allowed, retry_after = self.rate_limiter.check(
+                        f"{self.client_address[0]}:{method}:{route_pattern}"
+                    )
+                    if not allowed:
+                        self._write(
+                            HTTPStatus.TOO_MANY_REQUESTS,
+                            {"error": {"code": "rate_limit_exceeded", "message": "Request rate limit exceeded"}},
+                            request_id,
+                            {"Retry-After": str(retry_after), "Connection": "close"},
+                        )
+                        self.close_connection = True
+                        return
+                    break
         body = self.rfile.read(content_length) if content_length else b""
         if self.path.startswith("/api/"):
             self.path = self.path[4:]
@@ -107,7 +126,13 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _write_error(self, error: ApiError, request_id: str) -> None:
         self._write(error.status, {"error": {"code": error.code, "message": error.message}}, request_id)
 
-    def _write(self, status: int, payload: dict[str, Any] | bytes, request_id: Optional[str] = None) -> None:
+    def _write(
+        self,
+        status: int,
+        payload: dict[str, Any] | bytes,
+        request_id: Optional[str] = None,
+        headers: Optional[dict[str, str]] = None,
+    ) -> None:
         binary = isinstance(payload, bytes)
         body = (payload if binary else json.dumps(payload, ensure_ascii=False).encode("utf-8")) if status != HTTPStatus.NO_CONTENT else b""
         self.send_response(status)
@@ -116,6 +141,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         if request_id:
             self.send_header(self.request_id_header, request_id)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         if body:
             self.wfile.write(body)
